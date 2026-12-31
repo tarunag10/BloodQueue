@@ -214,7 +214,7 @@ pub fn run_template(cmd: str, payload: str) -> CmdOutcome needs { std.sys.Proces
     std.sys.arg(mut c, "-c")
     std.sys.arg(mut c, line)
     let res: std.sys.Output = std.sys.Process.run_status(c) catch {
-        _ => return CmdOutcome { ok: false, out: "spawn failed".clone() }
+        _ => return CmdOutcome { ok: false, out: "spawn failed" }
     }
     let ok: bool = match res.status {
         std.sys.Exit.Code { code } => code == 0u8,
@@ -275,7 +275,7 @@ pub fn run_tick_named(state: std.sync.Shared<std.sync.Mutex<SrvState>>, worker_n
         let st_name: str = std.sync.Shared.with_mutex(state, { s =>
             match get_job(s.st.q, job.id) {
                 .Some(j) => state_name(j.state).clone(),
-                .None => "unknown".clone(),
+                .None => "unknown",
             }
         })
         "{\"ran\":true,\"id\":${job.id},\"ok\":false,\"state\":\"${st_name}\",\"output\":\"${json_escape(res.out)}\"}"
@@ -313,7 +313,7 @@ priv fn dispatch(state: std.sync.Shared<std.sync.Mutex<SrvState>>, req: http.Req
             let st_name: str = std.sync.Shared.with_mutex(state, { mut s =>
                 match get_job(s.st.q, id) {
                     .Some(j) => state_name(j.state).clone(),
-                    .None => "ready".clone(),
+                    .None => "ready",
                 }
             })
             json_res(201u16, "{\"id\":${id},\"state\":\"${st_name}\"}")
@@ -336,7 +336,7 @@ priv fn dispatch(state: std.sync.Shared<std.sync.Mutex<SrvState>>, req: http.Req
             let id: u64 = parse_id(id_s) ?? 0u64
             if id == 0u64 { return json_res(400u16, error_json("invalid_id", "job id must be a positive integer")) }
             let body: AckReq = std.json.decode_bytes<AckReq>(req.body_bytes()) catch {
-                _ => AckReq { result: "ok".clone() }
+                _ => AckReq { result: "ok" }
             }
             let now: u64 = now_ms()
             let got: Option<Job> = std.sync.Shared.with_mutex(state, { mut s =>
@@ -356,7 +356,7 @@ priv fn dispatch(state: std.sync.Shared<std.sync.Mutex<SrvState>>, req: http.Req
             let id: u64 = parse_id(id_s) ?? 0u64
             if id == 0u64 { return json_res(400u16, error_json("invalid_id", "job id must be a positive integer")) }
             let body: FailReq = std.json.decode_bytes<FailReq>(req.body_bytes()) catch {
-                _ => FailReq { error: "failed".clone() }
+                _ => FailReq { error: "failed" }
             }
             let now: u64 = now_ms()
             let outcome: FailOutcome = std.sync.Shared.with_mutex(state, { mut s =>
@@ -368,7 +368,7 @@ priv fn dispatch(state: std.sync.Shared<std.sync.Mutex<SrvState>>, req: http.Req
             if !outcome.accepted {
                 let jn: str = match outcome.job {
                     .Some(j) => state_name(j.state).clone(),
-                    .None => "unknown".clone(),
+                    .None => "unknown",
                 }
                 return json_res(409u16, "{\"error\":\"not_reserved\",\"detail\":\"job is ${jn}\"}")
             }

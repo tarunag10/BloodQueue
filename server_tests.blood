@@ -2,7 +2,7 @@ namespace bloodqueue
 
 priv fn tstate() -> std.sync.Shared<std.sync.Mutex<SrvState>> {
     let qs: Vec<str> = Vec.new<str>()
-    qs.push("default".clone())
+    qs.push("default")
     std.sync.Shared.new_mutex<SrvState>(mem_state("echo {payload}", qs, 30000u64, 0u64))
 }
 

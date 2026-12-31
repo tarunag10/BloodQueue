@@ -367,8 +367,8 @@ priv fn apply_enqueue(mut s: QueueState, payload: [u8]) -> bool {
         max_attempts: max_att,
         lease_until_ms: 0u64,
         state: state,
-        worker: "".clone(),
-        result: "".clone(),
+        worker: "",
+        result: "",
         created_ms: created_ms,
         finished_ms: 0u64,
     }
@@ -489,7 +489,7 @@ priv fn apply_ack(mut s: QueueState, payload: [u8]) -> bool {
     jj.result = result.clone()
     jj.finished_ms = at_ms
     jj.lease_until_ms = 0u64
-    jj.worker = "".clone()
+    jj.worker = ""
     let _ = reserved_remove(mut s, id)
     store_job(mut s, jj, prev)
     s.counters.acked = s.counters.acked + 1u64
@@ -516,7 +516,7 @@ priv fn apply_fail(mut s: QueueState, payload: [u8]) -> bool {
     jj.result = err.clone()
     jj.finished_ms = 0u64
     jj.lease_until_ms = 0u64
-    jj.worker = "".clone()
+    jj.worker = ""
     let _ = reserved_remove(mut s, id)
     store_job(mut s, jj, prev)
     delay_heap_push(mut s, DelayEntry { run_at_ms: retry_at, id: id })
@@ -541,7 +541,7 @@ priv fn apply_dead(mut s: QueueState, payload: [u8]) -> bool {
     jj.result = err.clone()
     jj.finished_ms = at_ms
     jj.lease_until_ms = 0u64
-    jj.worker = "".clone()
+    jj.worker = ""
     let _ = reserved_remove(mut s, id)
     store_job(mut s, jj, prev)
     s.counters.failed = s.counters.failed + 1u64
@@ -567,7 +567,7 @@ priv fn apply_requeue(mut s: QueueState, payload: [u8]) -> bool {
     jj.attempts = jj.attempts + 1u32
     jj.result = err.clone()
     jj.lease_until_ms = 0u64
-    jj.worker = "".clone()
+    jj.worker = ""
     let qname: str = jj.queue.clone()
     let qi: u64 = ensure_queue(mut s, qname)
     let prio: i32 = jj.priority
@@ -595,8 +595,8 @@ priv fn apply_retry(mut s: QueueState, payload: [u8]) -> bool {
     jj.state = .Ready
     jj.attempts = 0u32
     jj.run_at_ms = at_ms
-    jj.result = "".clone()
-    jj.worker = "".clone()
+    jj.result = ""
+    jj.worker = ""
     jj.lease_until_ms = 0u64
     jj.finished_ms = 0u64
     let qname: str = jj.queue.clone()

@@ -241,7 +241,7 @@ pub struct Store {
 pub fn store_memory() -> Store {
     Store {
         q: qs_new(),
-        dir: "".clone(),
+        dir: "",
         seg_no: 1u64,
         seg_bytes: 0u64,
         flushed: 0u64,

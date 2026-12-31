@@ -52,12 +52,12 @@ priv fn api_call(method: str, url: str, body: str) -> ApiResult needs { http.Cli
         http.ClientRequest.delete(url)
     }
     let resp: http.ClientResponse = http.Client.execute(req) catch {
-        _ => return ApiResult { ok: false, status: 0u16, body: "connection failed".clone() }
+        _ => return ApiResult { ok: false, status: 0u16, body: "connection failed" }
     }
     let txt: str = try {
         resp.text()?
     } catch {
-        _ => "".clone()
+        _ => ""
     }
     ApiResult { ok: resp.status >= 200u16 && resp.status < 300u16, status: resp.status, body: txt }
 }
@@ -197,7 +197,7 @@ priv fn cmd_worker(args: Vec<str>) -> u8 needs { http.Client, std.sys.Process, s
     let queue: str = args[1u64].clone()
     let name: str = flag_value(args, "--worker", "bloodqueue-cli")
     let lease: u64 = flag_u64(args, "--lease-ms", 30000u64)
-    let tmpl: str = flag_value(args, "--exec", "sh -c '{payload}'".clone())
+    let tmpl: str = flag_value(args, "--exec", "sh -c '{payload}'")
     let server: str = flag_value(args, "--server", DEFAULT_SERVER)
     let once: bool = has_flag(args, "--once")
     let max_n: u64 = flag_u64(args, "--max", 0u64)
@@ -246,14 +246,14 @@ priv fn cmd_worker(args: Vec<str>) -> u8 needs { http.Client, std.sys.Process, s
 priv fn parse_queues(s: str) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
     if s.len() == 0u64 {
-        out.push("default".clone())
+        out.push("default")
         return out
     }
     for part in s.split(",") {
         let t: str = part.trim()
         if t.len() > 0u64 { out.push(t.clone()) }
     }
-    if out.len() == 0u64 { out.push("default".clone()) }
+    if out.len() == 0u64 { out.push("default") }
     out
 }
 
@@ -295,7 +295,7 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } 
     let lease_ms: u64 = flag_u64(args, "--lease-ms", 30000u64)
     let retention_ms: u64 = flag_u64(args, "--retention-ms", 3600000u64)
     let compact_every: u64 = flag_u64(args, "--compact-every", 20000u64)
-    let exec_tmpl: str = flag_value(args, "--exec", "sh -c '{payload}'".clone())
+    let exec_tmpl: str = flag_value(args, "--exec", "sh -c '{payload}'")
     let durable: bool = !has_flag(args, "--no-fsync")
     let queues_raw: str = flag_value(args, "--queues", "default")
     let queues: Vec<str> = parse_queues(queues_raw)
@@ -334,7 +334,7 @@ priv fn cmd_dump(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let qjson: str = queues_json(qs_stats(mut st.q, now))
     let b: std.text.Builder = std.text.Builder.with_capacity(1024u64)
     b.push_str("{\"data_dir\":\"${json_escape(dir)}\",\"snapshots\":${st.snapshots},\"torn_bytes\":${st.torn_bytes},\"pending_log_bytes\":${st.q.log.len()},\"stats\":")
-    b.push_str(stats_json(s, true, 0u64, 0u64, 0u64, "".clone()))
+    b.push_str(stats_json(s, true, 0u64, 0u64, 0u64, ""))
     b.push_str(",\"queues\":")
     b.push_str(qjson)
     b.push_str(",\"dead\":[")
@@ -381,7 +381,7 @@ priv fn run() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     }
     if cmd == "bench-durable" {
         let n: u64 = if args.len() >= 2u64 && !args[1u64].starts_with("--") { try { std.text.parse_u64(args[1u64])? } catch { _ => 20000u64 } } else { 20000u64 }
-        let dir: str = flag_value(args, "--data", "data/bench-durable".clone())
+        let dir: str = flag_value(args, "--data", "data/bench-durable")
         let durable: bool = !has_flag(args, "--no-fsync")
         std.sys.Stdio.write_out("${bench_durable_json(n, dir, durable)}\n") ?? ()
         return 0u8
