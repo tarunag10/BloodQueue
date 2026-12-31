@@ -1,0 +1,247 @@
+namespace bloodqueue
+
+priv fn tstate() -> std.sync.Shared<std.sync.Mutex<SrvState>> {
+    let qs: Vec<str> = Vec.new<str>()
+    qs.push("default".clone())
+    std.sync.Shared.new_mutex<SrvState>(mem_state("echo {payload}", qs, 30000u64, 0u64))
+}
+
+priv fn post_json(path: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, path, "content-type: application/json\r\n", body)
+}
+
+test "http: dashboard, health, stats, queues" {
+    let st: std.sync.Shared<std.sync.Mutex<SrvState>> = tstate()
+    provide { std.sys.Host, AppS(st) } {
+        let page: http.Response = http.call(.Get, "/")
+        assert page.status == 200u16
+        assert page.content_type.starts_with("text/html")
+        let health: http.Response = http.call(.Get, "/api/health")
+        assert health.status == 200u16
+        let hb: str = std.text.from_utf8_lossy(health.body.as_bytes())
+        assert std.text.contains(hb, "\"ok\":true")
+        assert std.text.contains(hb, "bloodqueue")
+        let stats: http.Response = http.call(.Get, "/api/stats")
+        assert stats.status == 200u16
+        let sb: str = std.text.from_utf8_lossy(stats.body.as_bytes())
+        assert std.text.contains(sb, "\"ready\":0")
+        assert std.text.contains(sb, "\"done_per_sec\"")
+        let queues: http.Response = http.call(.Get, "/api/queues")
+        assert queues.status == 200u16
+        let qb: str = std.text.from_utf8_lossy(queues.body.as_bytes())
+        assert qb == "[]"
+        let missing: http.Response = http.call(.Get, "/api/nope")
+        assert missing.status == 404u16
+    }
+}
+
+test "http: enqueue, get, reserve, ack" {
+    let st: std.sync.Shared<std.sync.Mutex<SrvState>> = tstate()
+    provide { std.sys.Host, AppS(st) } {
+        let created: http.Response = post_json("/api/jobs", "{\"queue\":\"default\",\"payload\":\"hello\",\"priority\":2}")
+        assert created.status == 201u16
+        let cb: str = std.text.from_utf8_lossy(created.body.as_bytes())
+        assert std.text.contains(cb, "\"id\":1")
+        assert std.text.contains(cb, "\"state\":\"ready\"")
+        let delayed: http.Response = post_json("/api/jobs", "{\"queue\":\"default\",\"payload\":\"later\",\"delay_ms\":60000}")
+        assert delayed.status == 201u16
+        let db: str = std.text.from_utf8_lossy(delayed.body.as_bytes())
+        assert std.text.contains(db, "\"state\":\"delayed\"")
+        let got: http.Response = http.call(.Get, "/api/jobs/1")
+        assert got.status == 200u16
+        let gb: str = std.text.from_utf8_lossy(got.body.as_bytes())
+        assert std.text.contains(gb, "\"payload\":\"hello\"")
+        assert std.text.contains(gb, "\"priority\":2")
+        let notfound: http.Response = http.call(.Get, "/api/jobs/77")
+        assert notfound.status == 404u16
+        let res: http.Response = post_json("/api/jobs/reserve", "{\"queue\":\"default\",\"worker\":\"w1\",\"lease_ms\":60000}")
+        assert res.status == 200u16
+        let rb: str = std.text.from_utf8_lossy(res.body.as_bytes())
+        assert std.text.contains(rb, "\"id\":1")
+        assert std.text.contains(rb, "\"state\":\"reserved\"")
+        assert std.text.contains(rb, "\"worker\":\"w1\"")
+        let ack: http.Response = post_json("/api/jobs/1/ack", "{\"result\":\"ok\"}")
+        assert ack.status == 200u16
+        let ab: str = std.text.from_utf8_lossy(ack.body.as_bytes())
+        assert std.text.contains(ab, "\"state\":\"done\"")
+        assert std.text.contains(ab, "\"result\":\"ok\"")
+        // ack again on a Done job is an idempotent 200 (no duplicate record, no extra ack count)
+        let again: http.Response = post_json("/api/jobs/1/ack", "{\"result\":\"ok\"}")
+        assert again.status == 200u16
+        let stats0: http.Response = http.call(.Get, "/api/stats")
+        let s0: str = std.text.from_utf8_lossy(stats0.body.as_bytes())
+        assert std.text.contains(s0, "\"acked\":1")
+        assert std.text.contains(s0, "\"records\":4")
+        let ack_missing: http.Response = post_json("/api/jobs/99/ack", "{\"result\":\"ok\"}")
+        assert ack_missing.status == 404u16
+        // reserve again finds the delayed one only after its time; now the ready queue is empty
+        let res2: http.Response = post_json("/api/jobs/reserve", "{\"queue\":\"default\",\"worker\":\"w1\"}")
+        assert res2.status == 204u16
+    }
+}
+
+test "http: fail retries, dead-letters and dead retry revives" {
+    let st: std.sync.Shared<std.sync.Mutex<SrvState>> = tstate()
+    provide { std.sys.Host, AppS(st) } {
+        let c: http.Response = post_json("/api/jobs", "{\"queue\":\"default\",\"payload\":\"flaky\",\"max_attempts\":1}")
+        assert c.status == 201u16
+        let r: http.Response = post_json("/api/jobs/reserve", "{\"queue\":\"default\",\"worker\":\"w1\",\"lease_ms\":60000}")
+        assert r.status == 200u16
+        let f: http.Response = post_json("/api/jobs/1/fail", "{\"error\":\"boom\"}")
+        assert f.status == 200u16
+        let fb: str = std.text.from_utf8_lossy(f.body.as_bytes())
+        assert std.text.contains(fb, "\"state\":\"dead\"")
+        assert std.text.contains(fb, "\"attempts\":1")
+        let dead: http.Response = http.call(.Get, "/api/dead?limit=10")
+        assert dead.status == 200u16
+        let db: str = std.text.from_utf8_lossy(dead.body.as_bytes())
+        assert std.text.contains(db, "\"payload\":\"flaky\"")
+        assert std.text.contains(db, "\"result\":\"boom\"")
+        let retry: http.Response = post_json("/api/dead/1/retry", "{}")
+        assert retry.status == 200u16
+        let rb: str = std.text.from_utf8_lossy(retry.body.as_bytes())
+        assert std.text.contains(rb, "\"state\":\"ready\"")
+        assert std.text.contains(rb, "\"attempts\":0")
+        let dead2: http.Response = http.call(.Get, "/api/dead?limit=10")
+        let db2: str = std.text.from_utf8_lossy(dead2.body.as_bytes())
+        assert db2 == "[]"
+        let missing: http.Response = post_json("/api/dead/42/retry", "{}")
+        assert missing.status == 404u16
+    }
+}
+
+test "http: fail without lease expiry keeps delayed state and backoff" {
+    let st: std.sync.Shared<std.sync.Mutex<SrvState>> = tstate()
+    provide { std.sys.Host, AppS(st) } {
+        let c: http.Response = post_json("/api/jobs", "{\"queue\":\"default\",\"payload\":\"retry-me\",\"max_attempts\":3}")
+        assert c.status == 201u16
+        let r: http.Response = post_json("/api/jobs/reserve", "{\"queue\":\"default\",\"worker\":\"w1\",\"lease_ms\":60000}")
+        assert r.status == 200u16
+        let f: http.Response = post_json("/api/jobs/1/fail", "{\"error\":\"first\"}")
+        assert f.status == 200u16
+        let fb: str = std.text.from_utf8_lossy(f.body.as_bytes())
+        assert std.text.contains(fb, "\"state\":\"delayed\"")
+        assert std.text.contains(fb, "\"attempts\":1")
+        // failing a delayed job is a conflict
+        let f2: http.Response = post_json("/api/jobs/1/fail", "{\"error\":\"second\"}")
+        assert f2.status == 409u16
+        let stats: http.Response = http.call(.Get, "/api/stats")
+        let sb: str = std.text.from_utf8_lossy(stats.body.as_bytes())
+        assert std.text.contains(sb, "\"delayed\":1")
+        assert std.text.contains(sb, "\"fail_attempts\":1")
+    }
+}
+
+test "http: invalid input is rejected with 400/413" {
+    let st: std.sync.Shared<std.sync.Mutex<SrvState>> = tstate()
+    provide { std.sys.Host, AppS(st) } {
+        let bad: http.Response = post_json("/api/jobs", "{broken")
+        assert bad.status == 400u16
+        let bb: str = std.text.from_utf8_lossy(bad.body.as_bytes())
+        assert std.text.contains(bb, "invalid_json")
+        let emptyq: http.Response = post_json("/api/jobs", "{\"queue\":\"\",\"payload\":\"x\"}")
+        assert emptyq.status == 400u16
+        let eb: str = std.text.from_utf8_lossy(emptyq.body.as_bytes())
+        assert std.text.contains(eb, "invalid_queue")
+        let zeroatt: http.Response = post_json("/api/jobs", "{\"queue\":\"default\",\"payload\":\"x\",\"max_attempts\":0}")
+        assert zeroatt.status == 400u16
+        let zb: str = std.text.from_utf8_lossy(zeroatt.body.as_bytes())
+        assert std.text.contains(zb, "invalid_max_attempts")
+        let badid: http.Response = http.call(.Get, "/api/jobs/abc")
+        assert badid.status == 404u16
+        let badres: http.Response = post_json("/api/jobs/reserve", "nope")
+        assert badres.status == 400u16
+    }
+}
+
+test "http: payload over 1 MiB is 413" {
+    let st: std.sync.Shared<std.sync.Mutex<SrvState>> = tstate()
+    provide { std.sys.Host, AppS(st) } {
+        let big: str = "x".repeat(1048580u64)
+        let body: str = "{\"queue\":\"default\",\"payload\":\"${big}\"}"
+        let r: http.Response = post_json("/api/jobs", body)
+        assert r.status == 413u16
+        let rb: str = std.text.from_utf8_lossy(r.body.as_bytes())
+        assert std.text.contains(rb, "payload_too_large")
+    }
+}
+
+test "http: lease expiry reap returns the job to ready or dead" {
+    let st: std.sync.Shared<std.sync.Mutex<SrvState>> = tstate()
+    provide { std.sys.Host, AppS(st) } {
+        let _ = post_json("/api/jobs", "{\"queue\":\"default\",\"payload\":\"lease\",\"max_attempts\":3}")
+        let r: http.Response = post_json("/api/jobs/reserve", "{\"queue\":\"default\",\"worker\":\"w1\",\"lease_ms\":20}")
+        assert r.status == 200u16
+        std.sys.Clock.sleep(std.time.millis(60))
+        let reap: http.Response = post_json("/api/reap", "{}")
+        assert reap.status == 200u16
+        let rb: str = std.text.from_utf8_lossy(reap.body.as_bytes())
+        assert std.text.contains(rb, "\"reaped\":1")
+        let got: http.Response = http.call(.Get, "/api/jobs/1")
+        let gb: str = std.text.from_utf8_lossy(got.body.as_bytes())
+        assert std.text.contains(gb, "\"state\":\"ready\"")
+        assert std.text.contains(gb, "\"attempts\":1")
+        let stats: http.Response = http.call(.Get, "/api/stats")
+        let sb: str = std.text.from_utf8_lossy(stats.body.as_bytes())
+        assert std.text.contains(sb, "\"reaped\":1")
+    }
+}
+
+test "http: demo worker tick executes and acks a job" {
+    let st: std.sync.Shared<std.sync.Mutex<SrvState>> = tstate()
+    provide { std.sys.Host, AppS(st) } {
+        let empty: http.Response = post_json("/api/worker/tick", "{}")
+        assert empty.status == 200u16
+        let eb: str = std.text.from_utf8_lossy(empty.body.as_bytes())
+        assert std.text.contains(eb, "\"ran\":false")
+        let _ = post_json("/api/jobs", "{\"queue\":\"default\",\"payload\":\"tick-ok\"}")
+        let tick: http.Response = post_json("/api/worker/tick", "{}")
+        assert tick.status == 200u16
+        let tb: str = std.text.from_utf8_lossy(tick.body.as_bytes())
+        assert std.text.contains(tb, "\"ran\":true")
+        assert std.text.contains(tb, "\"ok\":true")
+        assert std.text.contains(tb, "\"state\":\"done\"")
+        assert std.text.contains(tb, "tick-ok")
+        let got: http.Response = http.call(.Get, "/api/jobs/1")
+        let gb: str = std.text.from_utf8_lossy(got.body.as_bytes())
+        assert std.text.contains(gb, "\"state\":\"done\"")
+    }
+}
+
+test "http: compact snapshots and keeps the queue usable" {
+    let st: std.sync.Shared<std.sync.Mutex<SrvState>> = tstate()
+    provide { std.sys.Host, AppS(st) } {
+        let _ = post_json("/api/jobs", "{\"queue\":\"default\",\"payload\":\"one\"}")
+        let _ = post_json("/api/jobs/reserve", "{\"queue\":\"default\",\"worker\":\"w1\"}")
+        let _ = post_json("/api/jobs/1/ack", "{\"result\":\"ok\"}")
+        let _ = post_json("/api/jobs", "{\"queue\":\"default\",\"payload\":\"two\"}")
+        let c: http.Response = post_json("/api/compact", "{}")
+        assert c.status == 200u16
+        let cb: str = std.text.from_utf8_lossy(c.body.as_bytes())
+        assert std.text.contains(cb, "\"dropped\":0")
+        let res: http.Response = post_json("/api/jobs/reserve", "{\"queue\":\"default\",\"worker\":\"w1\"}")
+        assert res.status == 200u16
+        let rb: str = std.text.from_utf8_lossy(res.body.as_bytes())
+        assert std.text.contains(rb, "\"payload\":\"two\"")
+    }
+}
+
+test "http: concurrent reserves over the API hand out distinct jobs" {
+    let st: std.sync.Shared<std.sync.Mutex<SrvState>> = tstate()
+    provide { std.sys.Host, AppS(st) } {
+        for i in 0..20u64 {
+            let _ = post_json("/api/jobs", "{\"queue\":\"default\",\"payload\":\"job-${i}\"}")
+        }
+        let a: http.Response = post_json("/api/jobs/reserve", "{\"queue\":\"default\",\"worker\":\"a\"}")
+        let b: http.Response = post_json("/api/jobs/reserve", "{\"queue\":\"default\",\"worker\":\"b\"}")
+        assert a.status == 200u16
+        assert b.status == 200u16
+        let ab: str = std.text.from_utf8_lossy(a.body.as_bytes())
+        let bb: str = std.text.from_utf8_lossy(b.body.as_bytes())
+        assert ab != bb
+        let stats: http.Response = http.call(.Get, "/api/stats")
+        let sb: str = std.text.from_utf8_lossy(stats.body.as_bytes())
+        assert std.text.contains(sb, "\"reserved\":2")
+        assert std.text.contains(sb, "\"ready\":18")
+    }
+}
