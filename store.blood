@@ -1,0 +1,478 @@
+namespace bloodqueue
+
+/// Snapshot layout: `[u32 magic][u32 version][u64 base_seg][u64 next_id][u64 seq][8 x u64 counters]
+/// [u32 queue_rows] rows of [str name][6 x u64 counts] [u32 job_count] jobs [u32 crc32]`.
+/// `base_seg` is the WAL segment number whose records are all folded into the snapshot; replay
+/// of a data directory only applies segments numbered greater than `base_seg`.
+pub const SNAP_MAGIC: u32 = 0x31535142u32
+pub const SNAP_VERSION: u32 = 1u32
+pub const SEG_MAX: u64 = 4194304u64
+
+pub struct Snap {
+    pub state: QueueState,
+    pub base_seg: u64,
+}
+
+/// Serializes the state (jobs, per-queue counts, counters, next_id, seq) with a trailing CRC32.
+pub fn qs_snapshot(s: QueueState, base_seg: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(64u64 + s.jobs.len() * 64u64)
+    b.push_u32_le(SNAP_MAGIC)
+    b.push_u32_le(SNAP_VERSION)
+    b.push_u64_le(base_seg)
+    b.push_u64_le(s.next_id)
+    b.push_u64_le(s.seq)
+    b.push_u64_le(s.counters.enqueued)
+    b.push_u64_le(s.counters.reserved)
+    b.push_u64_le(s.counters.acked)
+    b.push_u64_le(s.counters.failed)
+    b.push_u64_le(s.counters.dead)
+    b.push_u64_le(s.counters.reaped)
+    b.push_u64_le(s.counters.retried)
+    b.push_u64_le(s.counters.promoted)
+    b.push_u32_le(s.qnames.len().to_u32())
+    for qi in 0..s.qnames.len() {
+        wr_str(mut b, s.qnames[qi].queue)
+        for k in 0..6u64 {
+            b.push_u64_le(s.qnames[qi].c[k])
+        }
+    }
+    b.push_u32_le(s.jobs.len().to_u32())
+    let id: u64 = 1u64
+    loop {
+        if id >= s.next_id { break }
+        match get_job(s, id) {
+            .Some(j) => {
+                b.push_u64_le(j.id)
+                wr_str(mut b, j.queue)
+                b.push_u32_le(j.priority.to_u32())
+                b.push_u64_le(j.run_at_ms)
+                b.push_u32_le(j.attempts)
+                b.push_u32_le(j.max_attempts)
+                b.push_u64_le(j.lease_until_ms)
+                b.push_byte(state_to_u8(j.state))
+                wr_str(mut b, j.worker)
+                wr_str(mut b, j.result)
+                b.push_u64_le(j.created_ms)
+                b.push_u64_le(j.finished_ms)
+                wr_str(mut b, j.payload)
+            }
+            .None => {}
+        }
+        id = id + 1u64
+    }
+    let crc: u32 = crc32(b.view_of())
+    b.push_u32_le(crc)
+    b
+}
+
+/// Parses a snapshot, rebuilding the job table, per-queue counts and both heaps.
+pub fn snapshot_decode(bytes: [u8]) -> Snap fails { QError } {
+    if bytes.len() < 16u64 {
+        return fail qerr("bad_snapshot", "snapshot is too short")
+    }
+    let want_crc: u32 = load_u32_le(bytes, bytes.len() - 4u64)
+    if crc32(bytes[0u64..bytes.len() - 4u64]) != want_crc {
+        return fail qerr("bad_snapshot", "snapshot CRC32 mismatch")
+    }
+    let (magic, at0) = rd_u32(bytes, 0u64) ?? (0u32, 0u64)
+    let at: u64 = at0
+    if magic != SNAP_MAGIC {
+        return fail qerr("bad_snapshot", "bad snapshot magic")
+    }
+    let (ver, at1) = rd_u32(bytes, at) ?? (0u32, 0u64)
+    if ver != SNAP_VERSION {
+        return fail qerr("bad_snapshot", "unsupported snapshot version")
+    }
+    at = at1
+    let (base_seg, at2) = rd_u64(bytes, at) ?? (0u64, 0u64)
+    let (next_id, at3) = rd_u64(bytes, at2) ?? (0u64, 0u64)
+    let (seq, at4) = rd_u64(bytes, at3) ?? (0u64, 0u64)
+    let (enq, at5) = rd_u64(bytes, at4) ?? (0u64, 0u64)
+    let (res, at6) = rd_u64(bytes, at5) ?? (0u64, 0u64)
+    let (ack, at7) = rd_u64(bytes, at6) ?? (0u64, 0u64)
+    let (fail_n, at8) = rd_u64(bytes, at7) ?? (0u64, 0u64)
+    let (dead_n, at9) = rd_u64(bytes, at8) ?? (0u64, 0u64)
+    let (reaped, at10) = rd_u64(bytes, at9) ?? (0u64, 0u64)
+    let (retried, at11) = rd_u64(bytes, at10) ?? (0u64, 0u64)
+    let (promoted, at12) = rd_u64(bytes, at11) ?? (0u64, 0u64)
+    let (qrows, at13) = rd_u32(bytes, at12) ?? (0u32, 0u64)
+    let s: QueueState = qs_new()
+    s.next_id = next_id
+    s.seq = seq
+    s.counters = Counters { enqueued: enq, reserved: res, acked: ack, failed: fail_n, dead: dead_n, reaped: reaped, retried: retried, promoted: promoted }
+    at = at13
+    for _qi in 0..qrows.to_u64() {
+        let (name, atq) = rd_str(bytes, at) ?? ("", 0u64)
+        at = atq
+        let row: QCounts = QCounts { queue: name.clone(), c: [0u64; 6], oldest_ready_id: 0u64, oldest_ready_ms: 0u64 }
+        for k in 0..6u64 {
+            let (cv, atc) = rd_u64(bytes, at) ?? (0u64, 0u64)
+            row.c[k] = cv
+            at = atc
+        }
+        let qi: u64 = s.qnames.len()
+        s.qnames.push(row)
+        std.Map.insert(mut s.qindex, name.clone(), qi)
+    }
+    let (njobs, atj) = rd_u32(bytes, at) ?? (0u32, 0u64)
+    at = atj
+    for _ji in 0..njobs.to_u64() {
+        let (id, a1) = rd_u64(bytes, at) ?? (0u64, 0u64)
+        let (queue, a2) = rd_str(bytes, a1) ?? ("", 0u64)
+        let (prio_u, a3) = rd_u32(bytes, a2) ?? (0u32, 0u64)
+        let (run_at, a4) = rd_u64(bytes, a3) ?? (0u64, 0u64)
+        let (attempts, a5) = rd_u32(bytes, a4) ?? (0u32, 0u64)
+        let (max_att, a6) = rd_u32(bytes, a5) ?? (0u32, 0u64)
+        let (lease_until, a7) = rd_u64(bytes, a6) ?? (0u64, 0u64)
+        let (st_u8, a8) = rd_u8(bytes, a7) ?? (1u8, 0u64)
+        let (worker, a9) = rd_str(bytes, a8) ?? ("", 0u64)
+        let (result, a10) = rd_str(bytes, a9) ?? ("", 0u64)
+        let (created_ms, a11) = rd_u64(bytes, a10) ?? (0u64, 0u64)
+        let (finished_ms, a12) = rd_u64(bytes, a11) ?? (0u64, 0u64)
+        let (payload, a13) = rd_str(bytes, a12) ?? ("", 0u64)
+        at = a13
+        let state: JobState = state_from_u8(st_u8)
+        let job: Job = Job {
+            id: id,
+            queue: queue.clone(),
+            payload: payload.clone(),
+            priority: prio_u.to_i32(),
+            run_at_ms: run_at,
+            attempts: attempts,
+            max_attempts: max_att,
+            lease_until_ms: lease_until,
+            state: state,
+            worker: worker.clone(),
+            result: result.clone(),
+            created_ms: created_ms,
+            finished_ms: finished_ms,
+        }
+        let qi: u64 = match std.Map.get_cloned_str(s.qindex, queue) {
+            .Some(q) => q,
+            .None => 0u64,
+        }
+        std.Map.insert(mut s.jobs, id, job)
+        if state == .Ready {
+            ready_heap_push(mut s, ReadyEntry { priority: prio_u.to_i32(), run_at_ms: run_at, id: id, created_ms: created_ms, qidx: qi })
+        } else if state == .Delayed {
+            delay_heap_push(mut s, DelayEntry { run_at_ms: run_at, id: id })
+        } else if state == .Reserved {
+            s.reserved.push(id)
+        }
+    }
+    Snap { state: s, base_seg: base_seg }
+}
+
+/// Compaction: drops Done/Failed jobs whose `finished_ms` is older than `retention_ms`.
+/// Returns the number of jobs dropped.
+pub fn qs_compact(mut s: QueueState, now_ms: u64, retention_ms: u64) -> u64 {
+    let dropped: Vec<u64> = Vec.new<u64>()
+    let id: u64 = 1u64
+    loop {
+        if id >= s.next_id { break }
+        match get_job(s, id) {
+            .Some(j) => {
+                let finished: bool = j.state == .Done || j.state == .Failed
+                if finished && j.finished_ms > 0u64 && now_ms > j.finished_ms && now_ms - j.finished_ms > retention_ms {
+                    dropped.push(id)
+                }
+            }
+            .None => {}
+        }
+        id = id + 1u64
+    }
+    for i in 0..dropped.len() {
+        let jid: u64 = dropped[i]
+        match get_job(s, jid) {
+            .Some(j) => {
+                let qi: u64 = match std.Map.get_cloned_str(s.qindex, j.queue) {
+                    .Some(q) => q,
+                    .None => 0u64,
+                }
+                count_add(mut s, qi, j.state, -1)
+                let _ = std.Map.remove(mut s.jobs, jid)
+                let _ = reserved_remove(mut s, jid)
+            }
+            .None => {}
+        }
+    }
+    dropped.len()
+}
+
+// ---------------------------------------------------------------------------
+// Durable store: snapshot file + WAL segment files under a data directory.
+// ---------------------------------------------------------------------------
+
+priv fn pad6(n: u64) -> str {
+    let d: str = "${n}"
+    if d.len() >= 6u64 { return d }
+    let b: std.text.Builder = std.text.Builder.with_capacity(10u64)
+    for _i in 0..(6u64 - d.len()) { b.push_str("0") }
+    b.push_str(d)
+    b.finish()
+}
+
+pub fn seg_path(dir: str, n: u64) -> str {
+    std.path.join(dir, "wal-${pad6(n)}.log")
+}
+
+pub fn snap_path(dir: str) -> str {
+    std.path.join(dir, "snapshot.bin")
+}
+
+pub struct Store {
+    pub q: QueueState,
+    pub dir: str,
+    pub seg_no: u64,
+    pub seg_bytes: u64,
+    pub flushed: u64,
+    pub durable: bool,
+    pub persist: bool,
+    pub records_at_snap: u64,
+    pub snapshots: u64,
+    pub flushes: u64,
+    pub bytes_written: u64,
+    pub torn_bytes: u64,
+    pub retention_ms: u64,
+    pub compact_every: u64,
+    pub io_errors: u64,
+}
+
+pub fn store_memory() -> Store {
+    Store {
+        q: qs_new(),
+        dir: "".clone(),
+        seg_no: 1u64,
+        seg_bytes: 0u64,
+        flushed: 0u64,
+        durable: false,
+        persist: false,
+        records_at_snap: 0u64,
+        snapshots: 0u64,
+        flushes: 0u64,
+        bytes_written: 0u64,
+        torn_bytes: 0u64,
+        retention_ms: 3600000u64,
+        compact_every: 20000u64,
+        io_errors: 0u64,
+    }
+}
+
+/// Parses the segment number out of a `wal-NNNNNN.log` file name.
+pub fn seg_number(name: str) -> u64 {
+    if name.len() < 9u64 { return 0u64 }
+    if !name.starts_with("wal-") || !name.ends_with(".log") { return 0u64 }
+    let n: u64 = 0u64
+    let digits: u64 = name.len() - 8u64
+    for i in 0..digits {
+        let c: u8 = name.byte(4u64 + i)
+        if c < 48u8 || c > 57u8 { return 0u64 }
+        n = n * 10u64 + (c - 48u8).to_u64()
+    }
+    n
+}
+
+/// Opens (creating when missing) a data directory: loads the snapshot, then replays every WAL
+/// segment numbered above the snapshot's `base_seg`. A torn tail in the last segment is
+/// tolerated and reported in `torn_bytes`.
+pub fn store_open(dir: str, durable: bool, retention_ms: u64) -> Store needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let st: Store = store_memory()
+    st.dir = dir.clone()
+    st.durable = durable
+    st.persist = true
+    st.retention_ms = retention_ms
+    let snap_bytes: Vec<u8> = try {
+        std.sys.Fs.read(snap_path(dir))?
+    } catch {
+        _ => Vec.new<u8>()
+    }
+    let base_seg: u64 = 0u64
+    if snap_bytes.len() > 0u64 {
+        let snap: Snap = snapshot_decode(snap_bytes.view_of()) catch {
+            QError { code, msg } => {
+                let _ = code
+                let _ = msg
+                st.io_errors = st.io_errors + 1u64
+                Snap { state: qs_new(), base_seg: 0u64 }
+            }
+        }
+        st.q = snap.state
+        base_seg = snap.base_seg
+        st.records_at_snap = st.q.seq
+        st.snapshots = 1u64
+    }
+    // concatenate all segments above base_seg in ascending order
+    let names: Vec<str> = try {
+        let out: Vec<str> = Vec.new<str>()
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+        for e in entries {
+            let nm: str = e.name.clone()
+            if seg_number(nm) > base_seg { out.push(nm) }
+        }
+        out
+    } catch {
+        _ => Vec.new<str>()
+    }
+    let tail: Vec<u8> = Vec.new<u8>()
+    let max_seg: u64 = base_seg
+    for i in 0..names.len() {
+        let seg: u64 = seg_number(names[i])
+        let bytes: Vec<u8> = try {
+            std.sys.Fs.read(std.path.join(dir, names[i]))?
+        } catch {
+            _ => Vec.new<u8>()
+        }
+        tail.push_bytes(bytes.view_of())
+        if seg > max_seg { max_seg = seg }
+    }
+    let info: ReplayInfo = replay_into(mut st.q, tail.view_of())
+    st.torn_bytes = info.torn_bytes
+    st.flushed = st.q.log.len()
+    st.seg_no = max_seg + 1u64
+    // A torn tail means new appends must not follow the garbage: fold the valid prefix into a
+    // fresh snapshot (base = last segment) and delete the old segments.
+    if st.torn_bytes > 0u64 {
+        st.seg_no = max_seg
+        store_snapshot(mut st, 0u64)
+    }
+    st
+}
+
+/// Writes a fresh snapshot and clears the log. Used at startup after a torn tail (rewrites the
+/// log contiguously) and by compaction.
+pub fn store_snapshot(mut st: Store, now_ms: u64) needs { std.sys.Fs } {
+    if !st.persist { return }
+    let snap: Vec<u8> = qs_snapshot(st.q, st.seg_no)
+    let ok: bool = try {
+        std.sys.Fs.write_atomic(snap_path(st.dir), snap.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok {
+        st.io_errors = st.io_errors + 1u64
+        return
+    }
+    // delete segments at or below base_seg (st.seg_no)
+    let base: u64 = st.seg_no
+    let names: Vec<str> = try {
+        let out: Vec<str> = Vec.new<str>()
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(st.dir)?
+        for e in entries {
+            let nm: str = e.name.clone()
+            let n: u64 = seg_number(nm)
+            if n > 0u64 && n <= base { out.push(nm) }
+        }
+        out
+    } catch {
+        _ => Vec.new<str>()
+    }
+    for i in 0..names.len() {
+        try {
+            std.sys.Fs.remove(std.path.join(st.dir, names[i]))?
+        } catch {
+            _ => {}
+        }
+    }
+    st.seg_no = base + 1u64
+    st.seg_bytes = 0u64
+    st.flushed = 0u64
+    st.q.log.clear()
+    st.records_at_snap = st.q.seq
+    st.snapshots = st.snapshots + 1u64
+}
+
+/// Appends the not-yet-flushed log bytes to the current segment (fsync when durable), rotating
+/// to a new segment past `SEG_MAX`.
+pub fn store_flush(mut st: Store) -> bool needs { std.sys.Fs } {
+    if !st.persist {
+        st.flushed = st.q.log.len()
+        return true
+    }
+    let total: u64 = st.q.log.len()
+    if st.flushed >= total { return true }
+    let path: str = seg_path(st.dir, st.seg_no)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    } catch {
+        _ => {
+            st.io_errors = st.io_errors + 1u64
+            return false
+        }
+    }
+    let chunk: [u8] = st.q.log.view_of()[st.flushed..total]
+    let wrote: bool = try {
+        std.sys.Fs.write_all(fd, chunk)?
+        true
+    } catch {
+        _ => false
+    }
+    let synced: bool = try {
+        if st.durable { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }
+        true
+    } catch {
+        _ => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !wrote || !synced {
+        st.io_errors = st.io_errors + 1u64
+        return wrote
+    }
+    let pending: u64 = total - st.flushed
+    st.flushed = total
+    st.seg_bytes = st.seg_bytes + pending
+    st.flushes = st.flushes + 1u64
+    st.bytes_written = st.bytes_written + pending
+    if st.seg_bytes >= SEG_MAX {
+        st.seg_no = st.seg_no + 1u64
+        st.seg_bytes = 0u64
+    }
+    true
+}
+
+/// Compacts and snapshots when enough records accumulated since the last snapshot.
+pub fn store_maybe_compact(mut st: Store, now_ms: u64) needs { std.sys.Fs } {
+    if !st.persist { return }
+    if st.compact_every == 0u64 { return }
+    if st.q.seq >= st.records_at_snap + st.compact_every {
+        let _ = qs_compact(mut st.q, now_ms, st.retention_ms)
+        store_snapshot(mut st, now_ms)
+    }
+}
+
+pub fn store_enqueue(mut st: Store, queue: str, payload: str, prio: i32, delay_ms: u64, max_attempts: u32, now_ms: u64) -> u64 needs { std.sys.Fs } fails { QError } {
+    let id: u64 = q_enqueue(mut st.q, queue, payload, prio, delay_ms, max_attempts, now_ms)?
+    let _ = store_flush(mut st)
+    id
+}
+
+pub fn store_reserve(mut st: Store, queue: str, worker: str, lease_ms: u64, now_ms: u64) -> Option<Job> needs { std.sys.Fs } {
+    let got: Option<Job> = q_reserve(mut st.q, queue, worker, lease_ms, now_ms)
+    let _ = store_flush(mut st)
+    got
+}
+
+pub fn store_ack(mut st: Store, id: u64, result: str, now_ms: u64) -> Option<Job> needs { std.sys.Fs } {
+    let got: Option<Job> = q_ack(mut st.q, id, result, now_ms)
+    let _ = store_flush(mut st)
+    got
+}
+
+pub fn store_fail(mut st: Store, id: u64, err: str, now_ms: u64) -> FailOutcome needs { std.sys.Fs } {
+    let out: FailOutcome = q_fail(mut st.q, id, err, now_ms)
+    if out.accepted { let _ = store_flush(mut st) }
+    out
+}
+
+pub fn store_reap(mut st: Store, now_ms: u64) -> u64 needs { std.sys.Fs } {
+    let n: u64 = q_reap(mut st.q, now_ms)
+    if n > 0u64 { let _ = store_flush(mut st) }
+    n
+}
+
+pub fn store_retry_dead(mut st: Store, id: u64, now_ms: u64) -> Option<Job> needs { std.sys.Fs } {
+    let got: Option<Job> = q_retry_dead(mut st.q, id, now_ms)
+    let _ = store_flush(mut st)
+    got
+}

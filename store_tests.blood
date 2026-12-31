@@ -1,0 +1,194 @@
+namespace bloodqueue
+
+priv fn tmp_dir(tag: str) -> str needs { std.sys.Env } {
+    std.path.join(std.sys.temp_dir(), "bloodqueue-test-${tag}")
+}
+
+priv fn mixed_ops(mut s: QueueState, t0: u64) fails { QError } {
+    let _ = q_enqueue(mut s, "default", "a", 1, 0u64, 2u32, t0)?
+    let _ = q_enqueue(mut s, "default", "b", 5, 0u64, 3u32, t0)?
+    let _ = q_enqueue(mut s, "bulk", "c", 0, 500u64, 1u32, t0)?
+    let _ = q_reserve(mut s, "default", "w1", 1000u64, t0 + 10u64)
+    let _ = q_reserve(mut s, "default", "w2", 1000u64, t0 + 10u64)
+    let _ = q_ack(mut s, 1u64, "ok", t0 + 20u64)
+    let _ = q_fail(mut s, 2u64, "nope", t0 + 20u64)
+    let _ = q_reserve(mut s, "bulk", "w1", 50u64, t0 + 600u64)
+    let _ = q_reap(mut s, t0 + 700u64)
+}
+
+test "snapshot round trip preserves jobs, counts and scheduling order" {
+    let s: QueueState = qs_new()
+    let t0: u64 = 2000u64
+    let _ = q_enqueue(mut s, "q", "low", 0, 0u64, 3u32, t0)?
+    let _ = q_enqueue(mut s, "q", "high", 7, 0u64, 3u32, t0)?
+    let _ = q_enqueue(mut s, "q", "delayed", 0, 100u64, 2u32, t0)?
+    let _ = q_reserve(mut s, "q", "w1", 1000u64, t0)
+    mixed_ops(mut s, t0)?
+    let snap: Vec<u8> = qs_snapshot(s, 4u64)
+    let back: Snap = snapshot_decode(snap.view_of())?
+    assert back.base_seg == 4u64
+    assert qs_fingerprint(back.state) == qs_fingerprint(s)
+    // heaps are rebuilt: reserving gives the same job and order
+    let a: Job = q_reserve(mut back.state, "q", "w9", 1000u64, t0 + 5u64) ?? get_job(s, 1u64) ?? Job { id: 0u64, queue: "", payload: "", priority: 0, run_at_ms: 0u64, attempts: 0u32, max_attempts: 0u32, lease_until_ms: 0u64, state: .Ready, worker: "", result: "", created_ms: 0u64, finished_ms: 0u64 }
+    let b: Job = q_reserve(mut back.state, "q", "w9", 1000u64, t0 + 5u64) ?? a
+    assert a.payload == "high"
+    assert b.payload == "low"
+}
+
+test "snapshot + log tail replay equals the live state" {
+    let s: QueueState = qs_new()
+    let t0: u64 = 3000u64
+    let _ = q_enqueue(mut s, "q", "one", 0, 0u64, 2u32, t0)?
+    let _ = q_enqueue(mut s, "q", "two", 3, 0u64, 2u32, t0)?
+    // snapshot here
+    let snap: Vec<u8> = qs_snapshot(s, 0u64)
+    let tail_start: u64 = s.log.len()
+    // more operations after the snapshot
+    let _ = q_enqueue(mut s, "q", "three", 1, 100u64, 1u32, t0 + 50u64)?
+    let _ = q_reserve(mut s, "q", "w1", 500u64, t0 + 60u64)
+    let _ = q_ack(mut s, 2u64, "completed", t0 + 70u64)
+    let _ = q_reserve(mut s, "q", "w2", 50u64, t0 + 150u64)
+    let _ = q_reap(mut s, t0 + 250u64)
+    let _ = q_fail(mut s, 1u64, "err", t0 + 260u64)
+    let tail: Vec<u8> = Vec.with_capacity<u8>(s.log.len() - tail_start)
+    tail.push_bytes(s.log[tail_start..s.log.len()])
+    assert tail.len() > 0u64
+    let snap2: Snap = snapshot_decode(snap.view_of())?
+    let restored: QueueState = snap2.state
+    let info: ReplayInfo = replay_into(mut restored, tail)
+    assert info.torn_bytes == 0u64
+    assert info.applied == info.records
+    assert qs_fingerprint(restored) == qs_fingerprint(s)
+}
+
+test "corrupt snapshot is rejected" {
+    let s: QueueState = qs_new()
+    let _ = q_enqueue(mut s, "q", "p", 0, 0u64, 1u32, 0u64)?
+    let snap: Vec<u8> = qs_snapshot(s, 0u64)
+    snap[10u64] = snap[10u64] ^ 0xFFu8
+    let ok: bool = try {
+        let _ = snapshot_decode(snap.view_of())?
+        true
+    } catch {
+        QError { code, .. } => code == "bad_snapshot"
+    }
+    assert ok
+    let tiny: Vec<u8> = Vec.new<u8>()
+    let ok2: bool = try {
+        let _ = snapshot_decode(tiny.view_of())?
+        true
+    } catch {
+        QError { code, .. } => code == "bad_snapshot"
+    }
+    assert ok2
+}
+
+test "compaction drops done jobs older than the retention window" {
+    let s: QueueState = qs_new()
+    let t0: u64 = 1000u64
+    let _ = q_enqueue(mut s, "q", "old", 0, 0u64, 1u32, t0)?
+    let _ = q_enqueue(mut s, "q", "recent", 0, 0u64, 1u32, t0)?
+    let _ = q_enqueue(mut s, "q", "pending", 0, 0u64, 1u32, t0)?
+    let _ = q_reserve(mut s, "q", "w", 100u64, t0)
+    let _ = q_reserve(mut s, "q", "w", 100u64, t0)
+    let _ = q_ack(mut s, 1u64, "ok", t0 + 10u64)
+    let _ = q_ack(mut s, 2u64, "ok", t0 + 5000u64)
+    let dropped: u64 = qs_compact(mut s, t0 + 5100u64, 1000u64)
+    assert dropped == 1u64
+    assert get_job(s, 1u64) == .None
+    if get_job(s, 2u64) is .Some(recent) { assert recent.payload == "recent" }
+    if get_job(s, 3u64) is .Some(pending) { assert pending.payload == "pending" }
+    // the pending job is untouched; a second compaction drops nothing
+    assert qs_compact(mut s, t0 + 5100u64, 1000u64) == 0u64
+    let st: Stats = qs_stats(mut s, t0 + 5100u64)
+    assert st.done == 1u64
+    assert st.ready == 1u64
+    assert st.jobs == 2u64
+}
+
+test "durable directory store round trips through snapshot + segments" {
+    provide { std.sys.Host } {
+        let dir: str = tmp_dir("durable")
+        try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+        let t0: u64 = 10000u64
+        let st: Store = store_open(dir, true, 3600000u64)
+        let a: u64 = store_enqueue(mut st, "jobs", "alpha", 2, 0u64, 2u32, t0)?
+        let b: u64 = store_enqueue(mut st, "jobs", "beta", 1, 0u64, 3u32, t0)?
+        let _ = store_enqueue(mut st, "later", "gamma", 0, 1000u64, 1u32, t0)?
+        let got: Job = store_reserve(mut st, "jobs", "w1", 100u64, t0 + 10u64) ?? get_job(st.q, a) ?? Job { id: 0u64, queue: "", payload: "", priority: 0, run_at_ms: 0u64, attempts: 0u32, max_attempts: 0u32, lease_until_ms: 0u64, state: .Ready, worker: "", result: "", created_ms: 0u64, finished_ms: 0u64 }
+        assert got.id == a
+        let _ = store_ack(mut st, a, "ok-a", t0 + 20u64)
+        let _ = store_reserve(mut st, "jobs", "w2", 100u64, t0 + 20u64)
+        let fo: FailOutcome = store_fail(mut st, b, "oops", t0 + 30u64)
+        assert fo.accepted
+        assert fo.dead == false
+        let live: str = qs_fingerprint(st.q)
+        assert st.flushes >= 6u64
+        assert st.io_errors == 0u64
+        // segments rotated? one segment is enough for six records, but the file must exist
+        let segs: u64 = count_segments(dir)
+        assert segs == 1u64
+
+        let st2: Store = store_open(dir, true, 3600000u64)
+        assert qs_fingerprint(st2.q) == live
+        assert st2.torn_bytes == 0u64
+        assert st2.io_errors == 0u64
+        // replay survived: the retry is still delayed, the ack is done
+        let jb: Job = get_job(st2.q, b) ?? got
+        assert jb.state == .Delayed
+        assert jb.attempts == 1u32
+
+        // a torn tail appended to the last segment is tolerated
+        let seg: str = seg_path(dir, 1u64)
+        let old: Vec<u8> = try { std.sys.Fs.read(seg)? } catch { _ => Vec.new<u8>() }
+        let torn: Vec<u8> = Vec.with_capacity<u8>(old.len() + 9u64)
+        torn.push_bytes(old.view_of())
+        for i in 0..9u64 { torn.push_byte(0xABu8) }
+        try { std.sys.Fs.write(seg, torn)? } catch { _ => {} }
+        let st3: Store = store_open(dir, true, 3600000u64)
+        assert qs_fingerprint(st3.q) == live
+        assert st3.torn_bytes == 9u64
+        // after the torn tail the store snapshots; new appends continue in a fresh segment
+        let c: u64 = store_enqueue(mut st3, "jobs", "delta", 0, 0u64, 1u32, t0 + 100u64)?
+        let _ = c
+        let live3: str = qs_fingerprint(st3.q)
+        let st4: Store = store_open(dir, true, 3600000u64)
+        assert qs_fingerprint(st4.q) == live3
+        if get_job(st4.q, c) is .Some(jc) {
+            assert jc.payload == "delta"
+        }
+        assert get_job(st4.q, c) is .Some(_)
+
+        // compaction: snapshot, log cleared, old segments removed, state preserved
+        store_compact_now(mut st4, t0 + 100000000u64)
+        let live4: str = qs_fingerprint(st4.q)
+        assert st4.q.log.len() == 0u64
+        assert count_segments(dir) == 0u64
+        let _ = store_enqueue(mut st4, "jobs", "epsilon", 0, 0u64, 1u32, t0 + 200u64)?
+        let live5: str = qs_fingerprint(st4.q)
+        let st5: Store = store_open(dir, true, 3600000u64)
+        assert qs_fingerprint(st5.q) == live5
+        let _ = live4
+        try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    }
+}
+
+priv fn store_compact_now(mut st: Store, now_ms: u64) needs { std.sys.Fs } {
+    let dropped: u64 = qs_compact(mut st.q, now_ms, st.retention_ms)
+    let _ = dropped
+    store_snapshot(mut st, now_ms)
+}
+
+priv fn count_segments(dir: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = try {
+        let out: u64 = 0u64
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+        for e in entries {
+            if seg_number(e.name) > 0u64 { out = out + 1u64 }
+        }
+        out
+    } catch {
+        _ => 0u64
+    }
+    n
+}
