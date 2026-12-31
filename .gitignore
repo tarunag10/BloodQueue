@@ -1,2 +1,7 @@
 .blood/
 *.tmp
+# built binary and local runtime data
+/app
+/bloodqueue
+/data/
+bench/tmp/

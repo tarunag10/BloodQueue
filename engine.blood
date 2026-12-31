@@ -1,0 +1,200 @@
+namespace bloodqueue
+
+/// Engine-wide bounds (typed errors are returned when they are exceeded).
+pub const MAX_PAYLOAD: u64 = 1048576u64
+pub const MAX_QUEUES: u64 = 64u64
+pub const MAX_JOBS: u64 = 1000000u64
+pub const MAX_NAME: u64 = 64u64
+pub const MAX_RESULT: u64 = 4096u64
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 3u32
+pub const MAX_BACKOFF_MS: u64 = 60000u64
+
+/// Lifecycle state of a job.
+@derive(std.Eq, Copy)
+pub enum JobState {
+    Ready,
+    Reserved,
+    Delayed,
+    Done,
+    Failed,
+    Dead,
+}
+
+pub fn state_to_u8(st: JobState) -> u8 {
+    match st {
+        .Ready => 1u8,
+        .Reserved => 2u8,
+        .Delayed => 3u8,
+        .Done => 4u8,
+        .Failed => 5u8,
+        .Dead => 6u8,
+    }
+}
+
+pub fn state_from_u8(b: u8) -> JobState {
+    match b {
+        1u8 => .Ready,
+        2u8 => .Reserved,
+        3u8 => .Delayed,
+        4u8 => .Done,
+        5u8 => .Failed,
+        _ => .Dead,
+    }
+}
+
+pub fn state_name(st: JobState) -> str {
+    match st {
+        .Ready => "ready",
+        .Reserved => "reserved",
+        .Delayed => "delayed",
+        .Done => "done",
+        .Failed => "failed",
+        .Dead => "dead",
+    }
+}
+
+/// One queued job. `created_ms` is the enqueue timestamp (also the base for "oldest ready age"),
+/// `finished_ms` is when the job reached Done/Dead (used by snapshot retention).
+@derive(std.Eq)
+pub struct Job {
+    pub id: u64,
+    pub queue: str,
+    pub payload: str,
+    pub priority: i32,
+    pub run_at_ms: u64,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub lease_until_ms: u64,
+    pub state: JobState,
+    pub worker: str,
+    pub result: str,
+    pub created_ms: u64,
+    pub finished_ms: u64,
+}
+
+pub fn job_copy(j: Job) -> Job {
+    Job {
+        id: j.id,
+        queue: j.queue.clone(),
+        payload: j.payload.clone(),
+        priority: j.priority,
+        run_at_ms: j.run_at_ms,
+        attempts: j.attempts,
+        max_attempts: j.max_attempts,
+        lease_until_ms: j.lease_until_ms,
+        state: j.state,
+        worker: j.worker.clone(),
+        result: j.result.clone(),
+        created_ms: j.created_ms,
+        finished_ms: j.finished_ms,
+    }
+}
+
+/// Typed engine error: `code` is stable and machine-readable, `msg` is for humans.
+pub struct QError {
+    pub code: str,
+    pub msg: str,
+}
+
+pub fn qerr(code: str, msg: str) -> QError {
+    QError { code: code.clone(), msg: msg.clone() }
+}
+
+/// Exponential backoff: `min(60s, 100ms * 2^attempt)` plus a deterministic jitter in 0..49 ms
+/// derived from the job id, so retries from the same burst do not line up.
+pub fn retry_backoff(attempt: u32, id: u64) -> u64 {
+    let a: u64 = attempt.to_u64()
+    let shift: u64 = if a > 10u64 { 10u64 } else { a }
+    let base: u64 = 100u64 << shift
+    let jitter: u64 = ((id % 1000000u64) * 2654435761u64) % 50u64
+    let total: u64 = base + jitter
+    if total > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { total }
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian byte codec used by the WAL and the snapshot.
+// ---------------------------------------------------------------------------
+
+pub fn load_u32_le(bytes: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(bytes, at)
+}
+
+pub fn load_u64_le(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(bytes, at)
+}
+
+pub fn wr_str(mut v: Vec<u8>, s: str) {
+    v.push_u32_le(s.len().to_u32())
+    v.push_str(s)
+}
+
+pub fn rd_u32(b: [u8], at: u64) -> Option<(u32, u64)> {
+    if at + 4u64 > b.len { return .None }
+    .Some((std.bytes.load_u32_le(b, at), at + 4u64))
+}
+
+pub fn rd_u64(b: [u8], at: u64) -> Option<(u64, u64)> {
+    if at + 8u64 > b.len { return .None }
+    .Some((std.bytes.load_u64_le(b, at), at + 8u64))
+}
+
+pub fn rd_u8(b: [u8], at: u64) -> Option<(u8, u64)> {
+    if at + 1u64 > b.len { return .None }
+    .Some((b[at], at + 1u64))
+}
+
+/// Length-prefixed (u32) UTF-8 string. Fails (`.None`) on a truncated or invalid string so a
+/// corrupt record is rejected rather than silently shortened.
+pub fn rd_str(b: [u8], at: u64) -> Option<(str, u64)> {
+    if at + 4u64 > b.len { return .None }
+    let n: u64 = std.bytes.load_u32_le(b, at).to_u64()
+    let start: u64 = at + 4u64
+    if start + n > b.len { return .None }
+    let slice: [u8] = b[start..start + n]
+    let parsed: Option<str> = try {
+        .Some(std.bytes.to_str(slice)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let s: str = match parsed {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    .Some((s, start + n))
+}
+
+test "job state codes round trip" {
+    let codes: [u8; 6] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    let states: [JobState; 6] = [.Ready, .Reserved, .Delayed, .Done, .Failed, .Dead]
+    for i in 0..6u64 {
+        assert state_to_u8(states[i]) == codes[i]
+        assert state_from_u8(codes[i]) == states[i]
+    }
+    assert state_name(.Delayed) == "delayed"
+}
+
+test "retry backoff grows and caps at 60s" {
+    assert retry_backoff(0u32, 1u64) >= 100u64
+    assert retry_backoff(0u32, 1u64) < 150u64
+    assert retry_backoff(1u32, 1u64) >= 200u64
+    assert retry_backoff(2u32, 1u64) >= 400u64
+    assert retry_backoff(10u32, 1u64) <= 60000u64
+    assert retry_backoff(40u32, 1u64) <= 60000u64
+    // jitter differs for different ids at the same attempt
+    assert retry_backoff(0u32, 1u64) != retry_backoff(0u32, 2u64)
+}
+
+test "string codec round trips and rejects truncation" {
+    let v: Vec<u8> = Vec.new<u8>()
+    wr_str(mut v, "hello")
+    wr_str(mut v, "")
+    let b: [u8] = v.view_of()
+    let (s1, at1) = rd_str(b, 0u64) ?? ("", 0u64)
+    assert s1 == "hello"
+    let (s2, at2) = rd_str(b, at1) ?? ("", 0u64)
+    assert s2 == ""
+    assert at2 == b.len
+    let cut: [u8] = b[0u64..6u64]
+    assert rd_str(cut, 0u64) == .None
+    assert rd_u64(b, b.len - 2u64) == .None
+}

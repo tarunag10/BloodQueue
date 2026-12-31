@@ -1,0 +1,346 @@
+namespace bloodqueue
+
+test "enqueue, reserve, ack lifecycle and stats" {
+    let s: QueueState = qs_new()
+    let t0: u64 = 1000u64
+    let id: u64 = q_enqueue(mut s, "default", "send-email", 0, 0u64, 3u32, t0)?
+    assert id == 1u64
+    let st0: Stats = qs_stats(mut s, t0)
+    assert st0.ready == 1u64
+    assert st0.jobs == 1u64
+    assert st0.queues.len() == 1u64
+    assert st0.queues[0].ready == 1u64
+    assert st0.queues[0].oldest_ready_age_ms == 0u64
+    let at: u64 = t0 + 250u64
+    let st1: Stats = qs_stats(mut s, at)
+    assert st1.oldest_ready_age_ms == 250u64
+
+    let got: Job = q_reserve(mut s, "default", "w1", 1000u64, at) ?? Job { id: 0u64, queue: "", payload: "", priority: 0, run_at_ms: 0u64, attempts: 0u32, max_attempts: 0u32, lease_until_ms: 0u64, state: .Ready, worker: "", result: "", created_ms: 0u64, finished_ms: 0u64 }
+    assert got.id == 1u64
+    assert got.state == .Reserved
+    assert got.worker == "w1"
+    assert got.lease_until_ms == at + 1000u64
+    assert got.attempts == 0u32
+    let st2: Stats = qs_stats(mut s, at)
+    assert st2.ready == 0u64
+    assert st2.reserved == 1u64
+    assert st2.queues[0].reserved == 1u64
+
+    let done: Job = q_ack(mut s, 1u64, "ok", at + 10u64) ?? got
+    assert done.state == .Done
+    assert done.result == "ok"
+    assert done.finished_ms == at + 10u64
+    let st3: Stats = qs_stats(mut s, at + 20u64)
+    assert st3.done == 1u64
+    assert st3.reserved == 0u64
+    assert st3.acked == 1u64
+    assert st3.enqueued == 1u64
+    assert st3.records == 3u64
+
+    // ack on an unknown id is None; ack on a Done job returns the job unchanged
+    assert q_ack(mut s, 99u64, "x", at) == .None
+    let again: Job = q_ack(mut s, 1u64, "x", at + 30u64) ?? got
+    assert again.state == .Done
+    assert again.result == "ok"
+}
+
+test "reserve hands out jobs by priority, then run_at, then id" {
+    let s: QueueState = qs_new()
+    let t0: u64 = 500u64
+    let _ = q_enqueue(mut s, "q", "low", 0, 0u64, 3u32, t0)?
+    let _ = q_enqueue(mut s, "q", "mid-a", 5, 0u64, 3u32, t0)?
+    let _ = q_enqueue(mut s, "q", "high", 9, 0u64, 3u32, t0)?
+    let _ = q_enqueue(mut s, "q", "mid-b", 5, 0u64, 3u32, t0)?
+    let _ = q_enqueue(mut s, "other", "other-q", 100, 0u64, 3u32, t0)?
+    let order: Vec<str> = Vec.new<str>()
+    loop {
+        match q_reserve(mut s, "q", "w", 1000u64, t0) {
+            .Some(j) => order.push(j.payload.clone()),
+            .None => break,
+        }
+    }
+    assert order.len() == 4u64
+    assert order[0] == "high"
+    assert order[1] == "mid-a"
+    assert order[2] == "mid-b"
+    assert order[3] == "low"
+    // only the "other" queue job remains ready
+    let st: Stats = qs_stats(mut s, t0)
+    assert st.ready == 1u64
+    let other: Job = q_reserve(mut s, "other", "w", 1000u64, t0) ?? Job { id: 0u64, queue: "", payload: "", priority: 0, run_at_ms: 0u64, attempts: 0u32, max_attempts: 0u32, lease_until_ms: 0u64, state: .Ready, worker: "", result: "", created_ms: 0u64, finished_ms: 0u64 }
+    assert other.payload == "other-q"
+    assert q_reserve(mut s, "q", "w", 1000u64, t0) == .None
+}
+
+test "delayed jobs are promoted when now passes run_at" {
+    let s: QueueState = qs_new()
+    let t0: u64 = 1000u64
+    let id: u64 = q_enqueue(mut s, "q", "later", 0, 500u64, 3u32, t0)?
+    let st: Stats = qs_stats(mut s, t0)
+    assert st.delayed == 1u64
+    assert st.ready == 0u64
+    // before run_at: nothing reserved, still delayed
+    assert q_reserve(mut s, "q", "w", 1000u64, t0 + 499u64) == .None
+    let st2: Stats = qs_stats(mut s, t0 + 499u64)
+    assert st2.delayed == 1u64
+    assert st2.promoted == 0u64
+    // exactly at run_at: promoted and reserved
+    let got: Job = q_reserve(mut s, "q", "w", 1000u64, t0 + 500u64) ?? Job { id: 0u64, queue: "", payload: "", priority: 0, run_at_ms: 0u64, attempts: 0u32, max_attempts: 0u32, lease_until_ms: 0u64, state: .Ready, worker: "", result: "", created_ms: 0u64, finished_ms: 0u64 }
+    assert got.id == id
+    assert got.payload == "later"
+    let st3: Stats = qs_stats(mut s, t0 + 500u64)
+    assert st3.promoted == 1u64
+    assert st3.delayed == 0u64
+    assert st3.reserved == 1u64
+}
+
+test "lease expiry reaps reserved jobs back to ready with attempts+1" {
+    let s: QueueState = qs_new()
+    let t0: u64 = 1000u64
+    let id: u64 = q_enqueue(mut s, "q", "p", 0, 0u64, 3u32, t0)?
+    let got: Job = q_reserve(mut s, "q", "w1", 100u64, t0) ?? Job { id: 0u64, queue: "", payload: "", priority: 0, run_at_ms: 0u64, attempts: 0u32, max_attempts: 0u32, lease_until_ms: 0u64, state: .Ready, worker: "", result: "", created_ms: 0u64, finished_ms: 0u64 }
+    assert got.id == id
+    assert q_reap(mut s, t0 + 99u64) == 0u64
+    assert q_reap(mut s, t0 + 100u64) == 1u64
+    let st: Stats = qs_stats(mut s, t0 + 100u64)
+    assert st.ready == 1u64
+    assert st.reserved == 0u64
+    assert st.reaped == 1u64
+    let j: Job = get_job(s, id) ?? got
+    assert j.state == .Ready
+    assert j.attempts == 1u32
+    assert j.worker == ""
+    assert j.result == "lease_expired"
+    // a second reap does nothing
+    assert q_reap(mut s, t0 + 200u64) == 0u64
+    // reserving again gives attempts=1 and the same job
+    let again: Job = q_reserve(mut s, "q", "w2", 100u64, t0 + 200u64) ?? got
+    assert again.id == id
+    assert again.attempts == 1u32
+    assert again.worker == "w2"
+}
+
+test "fail retries with backoff then dead-letters, and dead retry revives" {
+    let s: QueueState = qs_new()
+    let t0: u64 = 5000u64
+    let id: u64 = q_enqueue(mut s, "q", "flaky", 0, 0u64, 2u32, t0)?
+    let _ = q_reserve(mut s, "q", "w1", 60000u64, t0)
+    let out1: FailOutcome = q_fail(mut s, id, "boom", t0 + 10u64)
+    assert out1.found
+    assert out1.accepted
+    assert out1.dead == false
+    let j1: Job = out1.job ?? Job { id: 0u64, queue: "", payload: "", priority: 0, run_at_ms: 0u64, attempts: 0u32, max_attempts: 0u32, lease_until_ms: 0u64, state: .Ready, worker: "", result: "", created_ms: 0u64, finished_ms: 0u64 }
+    assert j1.state == .Delayed
+    assert j1.attempts == 1u32
+    assert j1.result == "boom"
+    let want_backoff: u64 = retry_backoff(1u32, id)
+    assert j1.run_at_ms == t0 + 10u64 + want_backoff
+    // not due yet
+    let early: u64 = t0 + 10u64 + want_backoff - 1u64
+    let _ = q_promote_due(mut s, early)
+    if get_job(s, id) is .Some(j_chk) { assert j_chk.state == .Delayed }
+    // due: promoted, reserved, failed again -> dead (attempts 2 of 2)
+    let got: Job = q_reserve(mut s, "q", "w2", 60000u64, t0 + 10u64 + want_backoff) ?? j1
+    assert got.id == id
+    let out2: FailOutcome = q_fail(mut s, id, "boom2", t0 + 20u64 + want_backoff)
+    assert out2.accepted
+    assert out2.dead
+    let j2: Job = out2.job ?? j1
+    assert j2.state == .Dead
+    assert j2.attempts == 2u32
+    assert j2.result == "boom2"
+    let st: Stats = qs_stats(mut s, t0 + 20u64 + want_backoff)
+    assert st.dead == 1u64
+    assert st.dead_total == 1u64
+    assert st.fail_attempts == 2u64
+
+    // retrying a dead job resets attempts and returns it to Ready
+    let revived: Job = q_retry_dead(mut s, id, t0 + 100u64) ?? j2
+    assert revived.state == .Ready
+    assert revived.attempts == 0u32
+    assert revived.result == ""
+    assert revived.run_at_ms == t0 + 100u64
+    let st2: Stats = qs_stats(mut s, t0 + 100u64)
+    assert st2.ready == 1u64
+    assert st2.dead == 0u64
+    assert st2.retried == 1u64
+    // retry on a non-dead job and an unknown id
+    let noop: Job = q_retry_dead(mut s, id, t0 + 101u64) ?? j2
+    assert noop.state == .Ready
+    assert q_retry_dead(mut s, 424242u64, t0) == .None
+}
+
+test "lease expiry dead-letters after max_attempts" {
+    let s: QueueState = qs_new()
+    let t0: u64 = 100u64
+    let id: u64 = q_enqueue(mut s, "q", "p", 0, 0u64, 1u32, t0)?
+    let _ = q_reserve(mut s, "q", "w", 50u64, t0)
+    assert q_reap(mut s, t0 + 50u64) == 1u64
+    let j: Job = get_job(s, id) ?? Job { id: 0u64, queue: "", payload: "", priority: 0, run_at_ms: 0u64, attempts: 0u32, max_attempts: 0u32, lease_until_ms: 0u64, state: .Ready, worker: "", result: "", created_ms: 0u64, finished_ms: 0u64 }
+    assert j.state == .Dead
+    assert j.attempts == 1u32
+}
+
+test "bounds are enforced with typed errors" {
+    let s: QueueState = qs_new()
+    let big: str = "x".repeat(1048577u64)
+    let e1: bool = try {
+        let _ = q_enqueue(mut s, "q", big, 0, 0u64, 3u32, 0u64)?
+        true
+    } catch {
+        QError { code, .. } => code == "payload_too_large"
+    }
+    assert e1
+    let e2: bool = try {
+        let _ = q_enqueue(mut s, "", "p", 0, 0u64, 3u32, 0u64)?
+        true
+    } catch {
+        QError { code, .. } => code == "invalid_queue"
+    }
+    assert e2
+    let e3: bool = try {
+        let _ = q_enqueue(mut s, "q", "p", 0, 0u64, 0u32, 0u64)?
+        true
+    } catch {
+        QError { code, .. } => code == "invalid_max_attempts"
+    }
+    assert e3
+    let longname: str = "q".repeat(65u64)
+    let e4: bool = try {
+        let _ = q_enqueue(mut s, longname, "p", 0, 0u64, 3u32, 0u64)?
+        true
+    } catch {
+        QError { code, .. } => code == "invalid_queue"
+    }
+    assert e4
+    for i in 0..64u64 {
+        let _ = q_enqueue(mut s, "q/${i}", "p", 0, 0u64, 1u32, 0u64)?
+    }
+    let e5: bool = try {
+        let _ = q_enqueue(mut s, "q/65", "p", 0, 0u64, 1u32, 0u64)?
+        true
+    } catch {
+        QError { code, .. } => code == "too_many_queues"
+    }
+    assert e5
+    // existing queue still accepts jobs at the queue limit
+    let _ = q_enqueue(mut s, "q/0", "p", 0, 0u64, 1u32, 0u64)?
+}
+
+test "replay of a mixed workload reproduces the live state exactly" {
+    let s: QueueState = qs_new()
+    let t0: u64 = 10000u64
+    let a: u64 = q_enqueue(mut s, "default", "a", 1, 0u64, 2u32, t0)?
+    let b: u64 = q_enqueue(mut s, "default", "b", 5, 0u64, 3u32, t0)?
+    let c: u64 = q_enqueue(mut s, "bulk", "c", 0, 100u64, 1u32, t0)?
+    let _ = q_reserve(mut s, "default", "w1", 500u64, t0 + 10u64)
+    let _ = q_reserve(mut s, "default", "w2", 500u64, t0 + 10u64)
+    let _ = q_ack(mut s, b, "done-b", t0 + 20u64)
+    let _ = q_fail(mut s, a, "e1", t0 + 20u64)
+    let _ = q_reserve(mut s, "bulk", "w1", 100u64, t0 + 110u64)
+    let _ = q_reap(mut s, t0 + 210u64)
+    let _ = q_reserve(mut s, "default", "w3", 500u64, t0 + 300u64)
+    let _ = q_fail(mut s, a, "e2", t0 + 310u64)
+    let _ = q_reserve(mut s, "default", "w4", 500u64, t0 + 5000u64)
+    let _ = q_fail(mut s, a, "e3", t0 + 5100u64)
+    let _ = q_retry_dead(mut s, a, t0 + 5200u64)
+    let _ = q_promote_due(mut s, t0 + 6000u64)
+    let _ = c
+    assert s.log.len() > 0u64
+    let log: Vec<u8> = Vec.with_capacity<u8>(s.log.len())
+    log.push_bytes(s.log.view_of())
+    let live: str = qs_fingerprint(s)
+    let back: QueueState = replay(log.view_of())
+    assert qs_fingerprint(back) == live
+    // the replayed log keeps the valid prefix and the same record count
+    assert back.log.len() == log.len()
+    assert back.seq == s.seq
+    assert b == 2u64
+}
+
+test "replay tolerates a torn tail and stops at a corrupt record" {
+    let s: QueueState = qs_new()
+    let _ = q_enqueue(mut s, "q", "one", 0, 0u64, 3u32, 0u64)?
+    let _ = q_enqueue(mut s, "q", "two", 0, 0u64, 3u32, 0u64)?
+    let log: Vec<u8> = Vec.with_capacity<u8>(s.log.len() + 7u64)
+    log.push_bytes(s.log.view_of())
+    for i in 0..7u64 { log.push_byte(0x77u8) }
+    let back: QueueState = replay(log.view_of())
+    assert back.jobs.len() == 2u64
+    let st: Stats = qs_stats(mut back, 0u64)
+    assert st.ready == 2u64
+    assert back.log.len() == s.log.len()
+
+    // corrupt the second record's payload: it is dropped along with the torn tail
+    let bad: Vec<u8> = Vec.with_capacity<u8>(s.log.len())
+    bad.push_bytes(s.log.view_of())
+    bad[s.log.len() - 3u64] = bad[s.log.len() - 3u64] ^ 0xFFu8
+    let back2: QueueState = replay(bad.view_of())
+    assert back2.jobs.len() == 1u64
+    let st2: Stats = qs_stats(mut back2, 0u64)
+    assert st2.ready == 1u64
+}
+
+test "two tasks reserving concurrently never get the same job twice" {
+    let s: QueueState = qs_new()
+    let t0: u64 = 1000u64
+    for i in 0..200u64 {
+        let _ = q_enqueue(mut s, "q", "job/${i}", 0, 0u64, 3u32, t0)?
+    }
+    let shared: std.sync.Shared<std.sync.Mutex<QueueState>> = std.sync.Shared.new_mutex<QueueState>(s)
+    let ids: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>(Vec.new<u64>())
+    provide { std.tasks.PoolTasks } {
+        scope(max_concurrency = 2) {
+            let t1: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                drain_reserve(move shared.share(), move ids.share(), "w1")
+            }
+            let t2: std.tasks.Task<u64, std.tasks.NoError> = fork {
+                drain_reserve(move shared.share(), move ids.share(), "w2")
+            }
+            let n1: u64 = std.tasks.Task.join_ok<u64>(move t1)
+            let n2: u64 = std.tasks.Task.join_ok<u64>(move t2)
+            assert n1 + n2 == 200u64
+        }
+    }
+    let total: u64 = std.sync.Shared.with_mutex(ids, { s2 => s2.len() })
+    assert total == 200u64
+    // all ids are distinct
+    let seen: Vec<u64> = std.sync.Shared.with_mutex(ids, { s2 => {
+        let out: Vec<u64> = Vec.new<u64>()
+        for i in 0..s2.len() { out.push(s2[i]) }
+        out
+    } })
+    seen.sort_u64()
+    let dup: u64 = 0u64
+    for i in 1..seen.len() {
+        if seen[i] == seen[i - 1u64] { dup = dup + 1u64 }
+    }
+    assert dup == 0u64
+    let ready_left: u64 = std.sync.Shared.with_mutex(shared, { s3 => s3.ready.len() })
+    let _ = ready_left
+    let released_reserved: u64 = std.sync.Shared.with_mutex(shared, { s3 => s3.reserved.len() })
+    assert released_reserved == 200u64
+    std.sync.Shared.release_mutex<QueueState>(move shared)
+    std.sync.Shared.release_mutex<Vec<u64>>(move ids)
+}
+
+priv fn drain_reserve(move st: std.sync.Shared<std.sync.Mutex<QueueState>>, move ids: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, name: str) -> u64 needs { std.tasks.Tasks } {
+    let n: u64 = 0u64
+    loop {
+        let got: u64 = std.sync.Shared.with_mutex(st, { mut s => {
+            let j: Option<Job> = q_reserve(mut s, "q", name, 1000u64, 1000u64)
+            match j {
+                .Some(x) => {
+                    std.sync.Shared.with_mutex(ids, { mut v => v.push(x.id) })
+                    x.id
+                }
+                .None => 0u64,
+            }
+        } })
+        if got == 0u64 { break }
+        n = n + 1u64
+    }
+    std.sync.Shared.release_mutex<QueueState>(move st)
+    std.sync.Shared.release_mutex<Vec<u64>>(move ids)
+    n
+}

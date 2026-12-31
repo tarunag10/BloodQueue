@@ -1,0 +1,1067 @@
+namespace bloodqueue
+
+/// Binary-heap key for a ready job: `(priority desc, run_at asc, id asc)`. The heap carries the
+/// key inline so sifting compares integers and never touches the job table.
+@derive(std.Eq, Copy)
+pub struct ReadyEntry {
+    pub priority: i32,
+    pub run_at_ms: u64,
+    pub id: u64,
+    pub created_ms: u64,
+    pub qidx: u64,
+}
+
+/// Binary-heap key for a delayed job: `(run_at asc, id asc)`.
+@derive(std.Eq, Copy)
+pub struct DelayEntry {
+    pub run_at_ms: u64,
+    pub id: u64,
+}
+
+/// Per-queue counters indexed by `state_to_u8(state) - 1`. `oldest_ready_id` caches the Ready
+/// job with the smallest `created_ms`; 0 means "recompute on next stats()".
+pub struct QCounts {
+    pub queue: str,
+    pub c: [u64; 6],
+    pub oldest_ready_id: u64,
+    pub oldest_ready_ms: u64,
+}
+
+pub struct Counters {
+    pub enqueued: u64,
+    pub reserved: u64,
+    pub acked: u64,
+    pub failed: u64,
+    pub dead: u64,
+    pub reaped: u64,
+    pub retried: u64,
+    pub promoted: u64,
+}
+
+/// The whole queue state. Pure value: no effects, fully replayable from its own log.
+pub struct QueueState {
+    pub jobs: std.Map<u64, Job>,
+    pub ready: Vec<ReadyEntry>,
+    pub delayed: Vec<DelayEntry>,
+    pub reserved: Vec<u64>,
+    pub qnames: Vec<QCounts>,
+    pub qindex: std.Map<str, u64>,
+    pub next_id: u64,
+    pub seq: u64,
+    pub counters: Counters,
+    pub log: Vec<u8>,
+}
+
+pub fn qs_new() -> QueueState {
+    QueueState {
+        jobs: std.Map.new<u64, Job>(),
+        ready: Vec.new<ReadyEntry>(),
+        delayed: Vec.new<DelayEntry>(),
+        reserved: Vec.new<u64>(),
+        qnames: Vec.new<QCounts>(),
+        qindex: std.Map.new<str, u64>(),
+        next_id: 1u64,
+        seq: 0u64,
+        counters: Counters { enqueued: 0u64, reserved: 0u64, acked: 0u64, failed: 0u64, dead: 0u64, reaped: 0u64, retried: 0u64, promoted: 0u64 },
+        log: Vec.new<u8>(),
+    }
+}
+
+pub fn queue_index(s: QueueState, name: str) -> Option<u64> {
+    std.Map.get_cloned_str(s.qindex, name)
+}
+
+/// Returns the index of `name` in the queue table, creating the row when it is new.
+priv fn ensure_queue(mut s: QueueState, name: str) -> u64 {
+    let found: Option<u64> = std.Map.get_cloned_str(s.qindex, name)
+    if found is .Some(qi) { return qi }
+    let qi: u64 = s.qnames.len()
+    s.qnames.push(QCounts { queue: name.clone(), c: [0u64; 6], oldest_ready_id: 0u64, oldest_ready_ms: 0u64 })
+    std.Map.insert(mut s.qindex, name.clone(), qi)
+    qi
+}
+
+priv fn count_add(mut s: QueueState, qi: u64, st: JobState, delta: i64) {
+    let idx: u64 = (state_to_u8(st) - 1u8).to_u64()
+    let cur: u64 = s.qnames[qi].c[idx]
+    if delta >= 0 {
+        s.qnames[qi].c[idx] = cur + delta.to_u64()
+    } else {
+        let d: u64 = (-delta).to_u64()
+        let next: u64 = if cur > d { cur - d } else { 0u64 }
+        s.qnames[qi].c[idx] = next
+    }
+}
+
+pub fn qcount(s: QueueState, qi: u64, st: JobState) -> u64 {
+    let idx: u64 = (state_to_u8(st) - 1u8).to_u64()
+    s.qnames[qi].c[idx]
+}
+
+// ---------------------------------------------------------------------------
+// Ready heap: priority desc, run_at asc, id asc
+// ---------------------------------------------------------------------------
+
+priv fn ready_before(a: ReadyEntry, b: ReadyEntry) -> bool {
+    if a.priority != b.priority { return a.priority > b.priority }
+    if a.run_at_ms != b.run_at_ms { return a.run_at_ms < b.run_at_ms }
+    a.id < b.id
+}
+
+priv fn ready_swap(mut s: QueueState, i: u64, j: u64) {
+    let t: ReadyEntry = s.ready[i]
+    s.ready[i] = s.ready[j]
+    s.ready[j] = t
+}
+
+priv fn ready_sift_up(mut s: QueueState, start: u64) {
+    let i: u64 = start
+    loop {
+        if i == 0u64 { break }
+        let parent: u64 = (i - 1u64) / 2u64
+        if ready_before(s.ready[i], s.ready[parent]) {
+            ready_swap(mut s, i, parent)
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn ready_sift_down(mut s: QueueState, start: u64) {
+    let i: u64 = start
+    loop {
+        let n: u64 = s.ready.len()
+        let l: u64 = i * 2u64 + 1u64
+        if l >= n { break }
+        let r: u64 = l + 1u64
+        let best: u64 = if r < n && ready_before(s.ready[r], s.ready[l]) { r } else { l }
+        if ready_before(s.ready[best], s.ready[i]) {
+            ready_swap(mut s, i, best)
+            i = best
+        } else {
+            break
+        }
+    }
+}
+
+pub fn ready_heap_push(mut s: QueueState, move e: ReadyEntry) {
+    s.ready.push(e)
+    let last: u64 = s.ready.len() - 1u64
+    ready_sift_up(mut s, last)
+}
+
+priv fn ready_heap_pop(mut s: QueueState) -> Option<ReadyEntry> {
+    let n: u64 = s.ready.len()
+    if n == 0u64 { return .None }
+    let top: ReadyEntry = s.ready[0u64]
+    let last: ReadyEntry = s.ready[n - 1u64]
+    let _ = s.ready.try_remove(n - 1u64)
+    if n > 1u64 {
+        s.ready[0u64] = last
+        ready_sift_down(mut s, 0u64)
+    }
+    .Some(top)
+}
+
+// ---------------------------------------------------------------------------
+// Delayed heap: run_at asc, id asc
+// ---------------------------------------------------------------------------
+
+priv fn delay_before(a: DelayEntry, b: DelayEntry) -> bool {
+    if a.run_at_ms != b.run_at_ms { return a.run_at_ms < b.run_at_ms }
+    a.id < b.id
+}
+
+priv fn delay_swap(mut s: QueueState, i: u64, j: u64) {
+    let t: DelayEntry = s.delayed[i]
+    s.delayed[i] = s.delayed[j]
+    s.delayed[j] = t
+}
+
+priv fn delay_sift_up(mut s: QueueState, start: u64) {
+    let i: u64 = start
+    loop {
+        if i == 0u64 { break }
+        let parent: u64 = (i - 1u64) / 2u64
+        if delay_before(s.delayed[i], s.delayed[parent]) {
+            delay_swap(mut s, i, parent)
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn delay_sift_down(mut s: QueueState, start: u64) {
+    let i: u64 = start
+    loop {
+        let n: u64 = s.delayed.len()
+        let l: u64 = i * 2u64 + 1u64
+        if l >= n { break }
+        let r: u64 = l + 1u64
+        let best: u64 = if r < n && delay_before(s.delayed[r], s.delayed[l]) { r } else { l }
+        if delay_before(s.delayed[best], s.delayed[i]) {
+            delay_swap(mut s, i, best)
+            i = best
+        } else {
+            break
+        }
+    }
+}
+
+priv fn delay_heap_push(mut s: QueueState, move e: DelayEntry) {
+    s.delayed.push(e)
+    let last: u64 = s.delayed.len() - 1u64
+    delay_sift_up(mut s, last)
+}
+
+priv fn delay_heap_pop(mut s: QueueState) -> Option<DelayEntry> {
+    let n: u64 = s.delayed.len()
+    if n == 0u64 { return .None }
+    let top: DelayEntry = s.delayed[0u64]
+    let last: DelayEntry = s.delayed[n - 1u64]
+    let _ = s.delayed.try_remove(n - 1u64)
+    if n > 1u64 {
+        s.delayed[0u64] = last
+        delay_sift_down(mut s, 0u64)
+    }
+    .Some(top)
+}
+
+/// Discards stale delayed-heap tops (jobs no longer Delayed or at a different `run_at`) and
+/// returns the next live one without removing it.
+priv fn delay_top_live(mut s: QueueState) -> Option<DelayEntry> {
+    loop {
+        if s.delayed.len() == 0u64 { return .None }
+        let e: DelayEntry = s.delayed[0u64]
+        let live: bool = match std.Map.get_cloned(s.jobs, e.id) {
+            .Some(j) => match j.state {
+                .Delayed => j.run_at_ms == e.run_at_ms,
+                _ => false,
+            },
+            .None => false,
+        }
+        if live { return .Some(e) }
+        let _ = delay_heap_pop(mut s)
+    }
+}
+
+test "ready heap orders priority desc, run_at asc, id asc" {
+    let s: QueueState = qs_new()
+    let _ = ensure_queue(mut s, "q")
+    let entries: [ReadyEntry; 5] = [
+        ReadyEntry { priority: 0, run_at_ms: 100u64, id: 1u64, created_ms: 1u64, qidx: 0u64 },
+        ReadyEntry { priority: 5, run_at_ms: 200u64, id: 2u64, created_ms: 2u64, qidx: 0u64 },
+        ReadyEntry { priority: 5, run_at_ms: 100u64, id: 3u64, created_ms: 3u64, qidx: 0u64 },
+        ReadyEntry { priority: 5, run_at_ms: 100u64, id: 0u64, created_ms: 4u64, qidx: 0u64 },
+        ReadyEntry { priority: -1, run_at_ms: 50u64, id: 5u64, created_ms: 5u64, qidx: 0u64 },
+    ]
+    for i in 0..5u64 { ready_heap_push(mut s, entries[i]) }
+    let order: Vec<u64> = Vec.new<u64>()
+    loop {
+        match ready_heap_pop(mut s) {
+            .Some(e) => order.push(e.id),
+            .None => break,
+        }
+    }
+    assert order.len() == 5u64
+    // (5,100,0) then (5,100,3) then (5,200,2) then (0,100,1) then (-1,50,5)
+    assert order[0] == 0u64
+    assert order[1] == 3u64
+    assert order[2] == 2u64
+    assert order[3] == 1u64
+    assert order[4] == 5u64
+}
+
+test "delayed heap pops earliest run_at first" {
+    let s: QueueState = qs_new()
+    delay_heap_push(mut s, DelayEntry { run_at_ms: 300u64, id: 1u64 })
+    delay_heap_push(mut s, DelayEntry { run_at_ms: 100u64, id: 2u64 })
+    delay_heap_push(mut s, DelayEntry { run_at_ms: 200u64, id: 3u64 })
+    delay_heap_push(mut s, DelayEntry { run_at_ms: 100u64, id: 1u64 })
+    let got: Vec<u64> = Vec.new<u64>()
+    loop {
+        match delay_heap_pop(mut s) {
+            .Some(e) => got.push(e.run_at_ms * 10u64 + e.id),
+            .None => break,
+        }
+    }
+    assert got.len() == 4u64
+    assert got[0] == 1001u64
+    assert got[1] == 1002u64
+    assert got[2] == 2003u64
+    assert got[3] == 3001u64
+    assert delay_heap_pop(mut s) == .None
+}
+
+// ---------------------------------------------------------------------------
+// Job table helpers
+// ---------------------------------------------------------------------------
+
+/// Stores a job, keeping the per-queue state counts in step. `prev` is the state the job held
+/// before (or `.None` for a new job).
+priv fn store_job(mut s: QueueState, move job: Job, prev: Option<JobState>) {
+    let qi: u64 = ensure_queue(mut s, job.queue)
+    if prev is .Some(pst) { count_add(mut s, qi, pst, -1) }
+    count_add(mut s, qi, job.state, 1)
+    let ready_now: bool = state_to_u8(job.state) == 1u8
+    if ready_now {
+        let old: u64 = s.qnames[qi].oldest_ready_id
+        let old_ms: u64 = s.qnames[qi].oldest_ready_ms
+        if old == 0u64 || job.created_ms < old_ms {
+            s.qnames[qi].oldest_ready_id = job.id
+            s.qnames[qi].oldest_ready_ms = job.created_ms
+        }
+    } else if s.qnames[qi].oldest_ready_id == job.id {
+        s.qnames[qi].oldest_ready_id = 0u64
+    }
+    std.Map.insert(mut s.jobs, job.id, job)
+}
+
+pub fn get_job(s: QueueState, id: u64) -> Option<Job> {
+    std.Map.get_cloned(s.jobs, id)
+}
+
+priv fn reserved_remove(mut s: QueueState, id: u64) -> bool {
+    for i in 0..s.reserved.len() {
+        if s.reserved[i] == id {
+            let _ = s.reserved.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+priv fn wr_u64_at(mut v: Vec<u8>, at: u64, x: u64) {
+    for i in 0..8u64 {
+        let sh: u64 = i * 8u64
+        v[at + i] = ((x >> sh) & 255u64).to_u8()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Record application. These are the ONLY functions that mutate the state: live operations and
+// log replay both go through them, so replay(bytes) reproduces the live state exactly.
+// ---------------------------------------------------------------------------
+
+priv fn apply_enqueue(mut s: QueueState, payload: [u8]) -> bool {
+    let at: u64 = 0u64
+    let (id, at1) = rd_u64(payload, at) ?? (0u64, 0u64)
+    if at1 == 0u64 { return false }
+    let (queue, at2) = rd_str(payload, at1) ?? ("", 0u64)
+    if at2 == 0u64 && queue.len() == 0u64 { return false }
+    let (prio_u, at3) = rd_u32(payload, at2) ?? (0u32, 0u64)
+    let (run_at, at4) = rd_u64(payload, at3) ?? (0u64, 0u64)
+    let (max_att, at5) = rd_u32(payload, at4) ?? (0u32, 0u64)
+    let (created_ms, at6) = rd_u64(payload, at5) ?? (0u64, 0u64)
+    let (pl, _at7) = rd_str(payload, at6) ?? ("", 0u64)
+    let state: JobState = if run_at > created_ms { .Delayed } else { .Ready }
+    let job: Job = Job {
+        id: id,
+        queue: queue.clone(),
+        payload: pl.clone(),
+        priority: prio_u.to_i32(),
+        run_at_ms: run_at,
+        attempts: 0u32,
+        max_attempts: max_att,
+        lease_until_ms: 0u64,
+        state: state,
+        worker: "".clone(),
+        result: "".clone(),
+        created_ms: created_ms,
+        finished_ms: 0u64,
+    }
+    let qi: u64 = ensure_queue(mut s, queue)
+    store_job(mut s, job, .None)
+    if state == .Delayed {
+        delay_heap_push(mut s, DelayEntry { run_at_ms: run_at, id: id })
+    } else {
+        ready_heap_push(mut s, ReadyEntry { priority: prio_u.to_i32(), run_at_ms: run_at, id: id, created_ms: created_ms, qidx: qi })
+    }
+    if id >= s.next_id { s.next_id = id + 1u64 }
+    s.counters.enqueued = s.counters.enqueued + 1u64
+    s.seq = s.seq + 1u64
+    true
+}
+
+/// Pops and returns the best live Ready job of `queue` (all queues when empty), discarding
+/// stale heap entries. Shared by live reserve and replay, so both pop identically.
+priv fn ready_remove_for(mut s: QueueState, queue: str) -> Option<Job> {
+    loop {
+        let n: u64 = s.ready.len()
+        if n == 0u64 { return .None }
+        let e: ReadyEntry = s.ready[0u64]
+        let live: bool = match std.Map.get_cloned(s.jobs, e.id) {
+            .Some(j) => match j.state {
+                .Ready => j.priority == e.priority && j.run_at_ms == e.run_at_ms,
+                _ => false,
+            },
+            .None => false,
+        }
+        if !live {
+            let _ = ready_heap_pop(mut s)
+            continue
+        }
+        if queue.len() > 0u64 && e.qidx < s.qnames.len() && s.qnames[e.qidx].queue != queue {
+            let best: u64 = n
+            let found: bool = false
+            for i in 0..n {
+                let cand: ReadyEntry = s.ready[i]
+                if cand.qidx >= s.qnames.len() || s.qnames[cand.qidx].queue != queue { continue }
+                if !found || ready_before(cand, s.ready[best]) {
+                    best = i
+                    found = true
+                }
+            }
+            if !found { return .None }
+            let chosen: ReadyEntry = s.ready[best]
+            let lasti: u64 = n - 1u64
+            if best != lasti {
+                let tail: ReadyEntry = s.ready[lasti]
+                s.ready[best] = tail
+                s.ready[lasti] = chosen
+                let _ = s.ready.try_remove(lasti)
+                ready_sift_down(mut s, best)
+            } else {
+                let _ = s.ready.try_remove(lasti)
+            }
+            return get_job(s, chosen.id)
+        }
+        let _ = ready_heap_pop(mut s)
+        return get_job(s, e.id)
+    }
+}
+
+priv fn finish_reserve(mut s: QueueState, move j: Job, worker: str, lease_until_ms: u64) -> u64 {
+    let jid: u64 = j.id
+    let jj: Job = job_copy(j)
+    let prev: Option<JobState> = .Some(jj.state)
+    let jj2: Job = Job {
+        id: jj.id,
+        queue: jj.queue.clone(),
+        payload: jj.payload.clone(),
+        priority: jj.priority,
+        run_at_ms: jj.run_at_ms,
+        attempts: jj.attempts,
+        max_attempts: jj.max_attempts,
+        lease_until_ms: lease_until_ms,
+        state: .Reserved,
+        worker: worker.clone(),
+        result: jj.result.clone(),
+        created_ms: jj.created_ms,
+        finished_ms: jj.finished_ms,
+    }
+    s.reserved.push(jid)
+    store_job(mut s, jj2, prev)
+    jid
+}
+
+priv fn apply_reserve(mut s: QueueState, payload: [u8]) -> u64 {
+    let (_id, at1) = rd_u64(payload, 0u64) ?? (0u64, 0u64)
+    let (queue, at2) = rd_str(payload, at1) ?? ("", 0u64)
+    let (worker, at3) = rd_str(payload, at2) ?? ("", 0u64)
+    let (lease_until, _at4) = rd_u64(payload, at3) ?? (0u64, 0u64)
+    let picked: Option<Job> = ready_remove_for(mut s, queue)
+    match picked {
+        .Some(j) => {
+            let jid: u64 = finish_reserve(mut s, j, worker, lease_until)
+            s.counters.reserved = s.counters.reserved + 1u64
+            s.seq = s.seq + 1u64
+            jid
+        }
+        .None => 0u64,
+    }
+}
+
+priv fn apply_ack(mut s: QueueState, payload: [u8]) -> bool {
+    let (id, at1) = rd_u64(payload, 0u64) ?? (0u64, 0u64)
+    let (at_ms, at2) = rd_u64(payload, at1) ?? (0u64, 0u64)
+    let (result, _at3) = rd_str(payload, at2) ?? ("", 0u64)
+    let cur: Job = match get_job(s, id) {
+        .Some(j) => j,
+        .None => return false,
+    }
+    if cur.state != .Reserved { return false }
+    let prev: Option<JobState> = .Some(cur.state)
+    let jj: Job = job_copy(cur)
+    jj.state = .Done
+    jj.result = result.clone()
+    jj.finished_ms = at_ms
+    jj.lease_until_ms = 0u64
+    jj.worker = "".clone()
+    let _ = reserved_remove(mut s, id)
+    store_job(mut s, jj, prev)
+    s.counters.acked = s.counters.acked + 1u64
+    s.seq = s.seq + 1u64
+    true
+}
+
+priv fn apply_fail(mut s: QueueState, payload: [u8]) -> bool {
+    let (id, at1) = rd_u64(payload, 0u64) ?? (0u64, 0u64)
+    let (retry_at, at2) = rd_u64(payload, at1) ?? (0u64, 0u64)
+    let (at_ms, at3) = rd_u64(payload, at2) ?? (0u64, 0u64)
+    let (err, _at4) = rd_str(payload, at3) ?? ("", 0u64)
+    let _ = at_ms
+    let cur: Job = match get_job(s, id) {
+        .Some(j) => j,
+        .None => return false,
+    }
+    if cur.state != .Reserved { return false }
+    let prev: Option<JobState> = .Some(cur.state)
+    let jj: Job = job_copy(cur)
+    jj.state = .Delayed
+    jj.attempts = jj.attempts + 1u32
+    jj.run_at_ms = retry_at
+    jj.result = err.clone()
+    jj.finished_ms = 0u64
+    jj.lease_until_ms = 0u64
+    jj.worker = "".clone()
+    let _ = reserved_remove(mut s, id)
+    store_job(mut s, jj, prev)
+    delay_heap_push(mut s, DelayEntry { run_at_ms: retry_at, id: id })
+    s.counters.failed = s.counters.failed + 1u64
+    s.seq = s.seq + 1u64
+    true
+}
+
+priv fn apply_dead(mut s: QueueState, payload: [u8]) -> bool {
+    let (id, at1) = rd_u64(payload, 0u64) ?? (0u64, 0u64)
+    let (at_ms, at2) = rd_u64(payload, at1) ?? (0u64, 0u64)
+    let (err, _at3) = rd_str(payload, at2) ?? ("", 0u64)
+    let cur: Job = match get_job(s, id) {
+        .Some(j) => j,
+        .None => return false,
+    }
+    if cur.state == .Done { return false }
+    let prev: Option<JobState> = .Some(cur.state)
+    let jj: Job = job_copy(cur)
+    jj.state = .Dead
+    jj.attempts = jj.attempts + 1u32
+    jj.result = err.clone()
+    jj.finished_ms = at_ms
+    jj.lease_until_ms = 0u64
+    jj.worker = "".clone()
+    let _ = reserved_remove(mut s, id)
+    store_job(mut s, jj, prev)
+    s.counters.failed = s.counters.failed + 1u64
+    s.counters.dead = s.counters.dead + 1u64
+    s.seq = s.seq + 1u64
+    true
+}
+
+/// Lease expiry: back to Ready with attempts+1 (or Dead when attempts reach max_attempts).
+priv fn apply_requeue(mut s: QueueState, payload: [u8]) -> bool {
+    let (id, at1) = rd_u64(payload, 0u64) ?? (0u64, 0u64)
+    let (at_ms, at2) = rd_u64(payload, at1) ?? (0u64, 0u64)
+    let (err, _at3) = rd_str(payload, at2) ?? ("", 0u64)
+    let _ = at_ms
+    let cur: Job = match get_job(s, id) {
+        .Some(j) => j,
+        .None => return false,
+    }
+    if cur.state != .Reserved { return false }
+    let prev: Option<JobState> = .Some(cur.state)
+    let jj: Job = job_copy(cur)
+    jj.state = .Ready
+    jj.attempts = jj.attempts + 1u32
+    jj.result = err.clone()
+    jj.lease_until_ms = 0u64
+    jj.worker = "".clone()
+    let qname: str = jj.queue.clone()
+    let qi: u64 = ensure_queue(mut s, qname)
+    let prio: i32 = jj.priority
+    let rat: u64 = jj.run_at_ms
+    let crt: u64 = jj.created_ms
+    let _ = reserved_remove(mut s, id)
+    store_job(mut s, jj, prev)
+    ready_heap_push(mut s, ReadyEntry { priority: prio, run_at_ms: rat, id: id, created_ms: crt, qidx: qi })
+    s.counters.reaped = s.counters.reaped + 1u64
+    s.seq = s.seq + 1u64
+    true
+}
+
+/// Dead-letter retry: back to Ready with attempts reset to 0.
+priv fn apply_retry(mut s: QueueState, payload: [u8]) -> bool {
+    let (id, at1) = rd_u64(payload, 0u64) ?? (0u64, 0u64)
+    let (at_ms, _at2) = rd_u64(payload, at1) ?? (0u64, 0u64)
+    let cur: Job = match get_job(s, id) {
+        .Some(j) => j,
+        .None => return false,
+    }
+    if cur.state != .Dead { return false }
+    let prev: Option<JobState> = .Some(cur.state)
+    let jj: Job = job_copy(cur)
+    jj.state = .Ready
+    jj.attempts = 0u32
+    jj.run_at_ms = at_ms
+    jj.result = "".clone()
+    jj.worker = "".clone()
+    jj.lease_until_ms = 0u64
+    jj.finished_ms = 0u64
+    let qname: str = jj.queue.clone()
+    let qi: u64 = ensure_queue(mut s, qname)
+    let prio: i32 = jj.priority
+    let crt: u64 = jj.created_ms
+    store_job(mut s, jj, prev)
+    ready_heap_push(mut s, ReadyEntry { priority: prio, run_at_ms: at_ms, id: id, created_ms: crt, qidx: qi })
+    s.counters.retried = s.counters.retried + 1u64
+    s.seq = s.seq + 1u64
+    true
+}
+
+/// Discards stale delayed-heap tops and pops the top when it is `id`.
+priv fn delay_drop_top_if(mut s: QueueState, id: u64) -> bool {
+    match delay_top_live(mut s) {
+        .Some(e) => {
+            if e.id == id {
+                let _ = delay_heap_pop(mut s)
+                return true
+            }
+            false
+        }
+        .None => false,
+    }
+}
+
+priv fn apply_promote(mut s: QueueState, payload: [u8]) -> bool {
+    let (id, _at1) = rd_u64(payload, 0u64) ?? (0u64, 0u64)
+    let _ = delay_drop_top_if(mut s, id)
+    let cur: Job = match get_job(s, id) {
+        .Some(j) => j,
+        .None => return false,
+    }
+    if cur.state != .Delayed { return false }
+    let prev: Option<JobState> = .Some(cur.state)
+    let jj: Job = job_copy(cur)
+    jj.state = .Ready
+    let qname: str = jj.queue.clone()
+    let qi: u64 = ensure_queue(mut s, qname)
+    let prio: i32 = jj.priority
+    let rat: u64 = jj.run_at_ms
+    let crt: u64 = jj.created_ms
+    store_job(mut s, jj, prev)
+    ready_heap_push(mut s, ReadyEntry { priority: prio, run_at_ms: rat, id: id, created_ms: crt, qidx: qi })
+    s.counters.promoted = s.counters.promoted + 1u64
+    s.seq = s.seq + 1u64
+    true
+}
+
+/// Applies one WAL record payload to the state. Returns false for an unknown kind or a record
+/// that does not fit the current state (replay skips it).
+pub fn apply_record(mut s: QueueState, kind: u8, payload: [u8]) -> bool {
+    match kind {
+        RK_ENQUEUE => apply_enqueue(mut s, payload),
+        RK_RESERVE => apply_reserve(mut s, payload) != 0u64,
+        RK_ACK => apply_ack(mut s, payload),
+        RK_FAIL => apply_fail(mut s, payload),
+        RK_DEAD => apply_dead(mut s, payload),
+        RK_REQUEUE => apply_requeue(mut s, payload),
+        RK_RETRY => apply_retry(mut s, payload),
+        RK_PROMOTE => apply_promote(mut s, payload),
+        _ => false,
+    }
+}
+
+/// Applies a framed record to the state and appends it to the in-memory log buffer.
+priv fn push_rec(mut s: QueueState, rec: Vec<u8>) -> bool {
+    let kind: u8 = rec[REC_HEADER]
+    let body: [u8] = rec.view_of()[REC_HEADER + 1u64..rec.len()]
+    let ok: bool = apply_record(mut s, kind, body)
+    if ok { s.log.push_bytes(rec.view_of()) }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Live operations (encode a record, apply it, append it to the log).
+// ---------------------------------------------------------------------------
+
+/// Enqueues a new job. Fails with a typed error when a bound is exceeded.
+pub fn q_enqueue(mut s: QueueState, queue: str, payload: str, prio: i32, delay_ms: u64, max_attempts: u32, now_ms: u64) -> u64 fails { QError } {
+    if queue.len() == 0u64 || queue.len() > MAX_NAME {
+        return fail qerr("invalid_queue", "queue name must be 1..64 bytes")
+    }
+    if payload.len() > MAX_PAYLOAD {
+        return fail qerr("payload_too_large", "payload exceeds 1 MiB")
+    }
+    if s.jobs.len() >= MAX_JOBS {
+        return fail qerr("too_many_jobs", "job table is full")
+    }
+    if max_attempts == 0u32 {
+        return fail qerr("invalid_max_attempts", "max_attempts must be at least 1")
+    }
+    let existing: Option<u64> = std.Map.get_cloned_str(s.qindex, queue)
+    if existing == .None && s.qnames.len() >= MAX_QUEUES {
+        return fail qerr("too_many_queues", "queue limit (64) reached")
+    }
+    let id: u64 = s.next_id
+    let run_at: u64 = if delay_ms > 0u64 { now_ms + delay_ms } else { now_ms }
+    let rec: Vec<u8> = rec_enqueue(id, queue, prio, run_at, max_attempts, now_ms, payload)
+    let _ok: bool = push_rec(mut s, rec)
+    id
+}
+
+/// Promotes delayed jobs whose `run_at_ms <= now_ms` into the ready heap. Each promotion is
+/// logged as a Promote record, so replay reproduces the promotion without reading the clock.
+pub fn q_promote_due(mut s: QueueState, now_ms: u64) -> u64 {
+    let n: u64 = 0u64
+    loop {
+        let top: Option<DelayEntry> = delay_top_live(mut s)
+        match top {
+            .Some(e) => {
+                if e.run_at_ms > now_ms { break }
+                let rec: Vec<u8> = rec_promote(e.id)
+                if push_rec(mut s, rec) { n = n + 1u64 }
+            }
+            .None => break,
+        }
+    }
+    n
+}
+
+/// Reserves the best ready job for `queue` (promoting due delayed jobs first): marks it
+/// Reserved, sets the lease (`lease_ms` 0 means 30000 ms), and logs a Reserve record.
+pub fn q_reserve(mut s: QueueState, queue: str, worker: str, lease_ms: u64, now_ms: u64) -> Option<Job> {
+    let _ = q_promote_due(mut s, now_ms)
+    let lease: u64 = if lease_ms == 0u64 { 30000u64 } else { lease_ms }
+    let lease_until: u64 = now_ms + lease
+    let p: Vec<u8> = Vec.with_capacity<u8>(32u64 + queue.len() + worker.len())
+    p.push_u64_le(0u64)
+    wr_str(mut p, queue)
+    wr_str(mut p, worker)
+    p.push_u64_le(lease_until)
+    let id: u64 = apply_reserve(mut s, p.view_of())
+    if id == 0u64 { return .None }
+    wr_u64_at(mut p, 0u64, id)
+    let rec: Vec<u8> = frame_record(RK_RESERVE, p)
+    s.log.push_bytes(rec.view_of())
+    get_job(s, id)
+}
+
+/// Marks a reserved job Done with `result`. Returns `.None` when the id is unknown, or the
+/// current job (state may be unchanged when it was not Reserved — the caller reports a conflict).
+pub fn q_ack(mut s: QueueState, id: u64, result: str, now_ms: u64) -> Option<Job> {
+    let cur: Job = match get_job(s, id) {
+        .Some(j) => j,
+        .None => return .None,
+    }
+    if cur.state != .Reserved { return .Some(cur) }
+    let rec: Vec<u8> = rec_ack(id, now_ms, result)
+    let _ = push_rec(mut s, rec)
+    get_job(s, id)
+}
+
+pub struct FailOutcome {
+    pub found: bool,
+    pub accepted: bool,
+    pub dead: bool,
+    pub job: Option<Job>,
+}
+
+/// Records a failed attempt. Attempts+1; when attempts reach `max_attempts` the job is
+/// dead-lettered (Dead), otherwise it is rescheduled to `now_ms + retry_backoff(attempts, id)`.
+pub fn q_fail(mut s: QueueState, id: u64, err: str, now_ms: u64) -> FailOutcome {
+    let cur: Job = match get_job(s, id) {
+        .Some(j) => j,
+        .None => return FailOutcome { found: false, accepted: false, dead: false, job: .None },
+    }
+    if cur.state != .Reserved {
+        return FailOutcome { found: true, accepted: false, dead: cur.state == .Dead, job: .Some(cur) }
+    }
+    let next_att: u32 = cur.attempts + 1u32
+    if next_att >= cur.max_attempts {
+        let rec: Vec<u8> = rec_dead(id, now_ms, err)
+        let _ = push_rec(mut s, rec)
+        FailOutcome { found: true, accepted: true, dead: true, job: get_job(s, id) }
+    } else {
+        let retry_at: u64 = now_ms + retry_backoff(next_att, id)
+        let rec: Vec<u8> = rec_fail(id, retry_at, now_ms, err)
+        let _ = push_rec(mut s, rec)
+        FailOutcome { found: true, accepted: true, dead: false, job: get_job(s, id) }
+    }
+}
+
+/// Returns leased jobs whose lease expired to the ready heap (attempts+1), dead-lettering a job
+/// whose attempts reach `max_attempts`. Returns the number of jobs reaped.
+pub fn q_reap(mut s: QueueState, now_ms: u64) -> u64 {
+    let due: Vec<u64> = Vec.new<u64>()
+    for i in 0..s.reserved.len() {
+        let id: u64 = s.reserved[i]
+        match get_job(s, id) {
+            .Some(j) => {
+                if j.state == .Reserved && j.lease_until_ms > 0u64 && j.lease_until_ms <= now_ms {
+                    due.push(id)
+                }
+            }
+            .None => {}
+        }
+    }
+    let n: u64 = 0u64
+    for i in 0..due.len() {
+        let id: u64 = due[i]
+        let cur: Job = match get_job(s, id) {
+            .Some(j) => j,
+            .None => continue,
+        }
+        if cur.state != .Reserved { continue }
+        let next_att: u32 = cur.attempts + 1u32
+        let rec: Vec<u8> = if next_att >= cur.max_attempts {
+            rec_dead(id, now_ms, "lease_expired")
+        } else {
+            rec_requeue(id, now_ms, "lease_expired")
+        }
+        if push_rec(mut s, rec) { n = n + 1u64 }
+    }
+    n
+}
+
+/// Re-enqueues a dead-lettered job (attempts reset to 0, ready now). Returns `.None` when the
+/// id is unknown, or the current job when it is not Dead.
+pub fn q_retry_dead(mut s: QueueState, id: u64, now_ms: u64) -> Option<Job> {
+    let cur: Job = match get_job(s, id) {
+        .Some(j) => j,
+        .None => return .None,
+    }
+    if cur.state != .Dead { return .Some(cur) }
+    let rec: Vec<u8> = rec_retry(id, now_ms)
+    let _ = push_rec(mut s, rec)
+    get_job(s, id)
+}
+
+// ---------------------------------------------------------------------------
+// Replay
+// ---------------------------------------------------------------------------
+
+pub struct ReplayInfo {
+    pub records: u64,
+    pub applied: u64,
+    pub torn_bytes: u64,
+    pub valid_bytes: u64,
+}
+
+/// Applies every valid record of `log` on top of `s` and keeps the valid prefix in `s.log`
+/// (so later appends continue right after it). Stops at the first torn or corrupt record.
+pub fn replay_into(mut s: QueueState, log: [u8]) -> ReplayInfo {
+    let scan: WalScan = wal_scan(log)
+    let applied: u64 = 0u64
+    for i in 0..scan.records.len() {
+        if apply_record(mut s, scan.records[i].kind, scan.records[i].payload.view_of()) {
+            applied = applied + 1u64
+        }
+    }
+    if scan.valid_bytes > 0u64 {
+        s.log.push_bytes(log[0..scan.valid_bytes])
+    }
+    ReplayInfo { records: scan.records.len(), applied: applied, torn_bytes: scan.torn_bytes, valid_bytes: scan.valid_bytes }
+}
+
+/// Rebuilds a queue state from a WAL byte buffer alone.
+pub fn replay(log: [u8]) -> QueueState {
+    let s: QueueState = qs_new()
+    let _ = replay_into(mut s, log)
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Stats
+// ---------------------------------------------------------------------------
+
+pub struct QStat {
+    pub queue: str,
+    pub ready: u64,
+    pub reserved: u64,
+    pub delayed: u64,
+    pub done: u64,
+    pub failed: u64,
+    pub dead: u64,
+    pub oldest_ready_age_ms: u64,
+}
+
+pub struct Stats {
+    pub jobs: u64,
+    pub ready: u64,
+    pub reserved: u64,
+    pub delayed: u64,
+    pub done: u64,
+    pub failed: u64,
+    pub dead: u64,
+    pub enqueued: u64,
+    pub acked: u64,
+    pub fail_attempts: u64,
+    pub dead_total: u64,
+    pub reaped: u64,
+    pub retried: u64,
+    pub promoted: u64,
+    pub oldest_ready_age_ms: u64,
+    pub log_bytes: u64,
+    pub records: u64,
+    pub queues: Vec<QStat>,
+}
+
+/// Age in ms of the oldest Ready job of queue `qi`. Validates the cached pointer and rescans the
+/// ready heap only when the cached job left Ready.
+pub fn oldest_ready_age(mut s: QueueState, qi: u64, now_ms: u64) -> u64 {
+    let ready_n: u64 = qcount(s, qi, .Ready)
+    if ready_n == 0u64 {
+        s.qnames[qi].oldest_ready_id = 0u64
+        s.qnames[qi].oldest_ready_ms = 0u64
+        return 0u64
+    }
+    let oid: u64 = s.qnames[qi].oldest_ready_id
+    let oms: u64 = s.qnames[qi].oldest_ready_ms
+    if oid != 0u64 {
+        match get_job(s, oid) {
+            .Some(j) => {
+                if j.state == .Ready && j.created_ms == oms {
+                    return if now_ms > oms { now_ms - oms } else { 0u64 }
+                }
+            }
+            .None => {}
+        }
+        s.qnames[qi].oldest_ready_id = 0u64
+    }
+    let best_id: u64 = 0u64
+    let best_ms: u64 = 0u64
+    for i in 0..s.ready.len() {
+        let e: ReadyEntry = s.ready[i]
+        if e.qidx != qi { continue }
+        match get_job(s, e.id) {
+            .Some(j) => {
+                if j.state == .Ready && j.created_ms == e.created_ms && (best_id == 0u64 || e.created_ms < best_ms) {
+                    best_id = j.id
+                    best_ms = e.created_ms
+                }
+            }
+            .None => {}
+        }
+    }
+    s.qnames[qi].oldest_ready_id = best_id
+    s.qnames[qi].oldest_ready_ms = best_ms
+    if best_id == 0u64 { return 0u64 }
+    if now_ms > best_ms { now_ms - best_ms } else { 0u64 }
+}
+
+/// Per-queue depths by state plus the global throughput counters.
+pub fn qs_stats(mut s: QueueState, now_ms: u64) -> Stats {
+    let out: Vec<QStat> = Vec.with_capacity<QStat>(s.qnames.len())
+    let ready: u64 = 0u64
+    let reserved: u64 = 0u64
+    let delayed: u64 = 0u64
+    let done: u64 = 0u64
+    let failed: u64 = 0u64
+    let dead: u64 = 0u64
+    let oldest: u64 = 0u64
+    for qi in 0..s.qnames.len() {
+        let age: u64 = oldest_ready_age(mut s, qi, now_ms)
+        let qs: QStat = QStat {
+            queue: s.qnames[qi].queue.clone(),
+            ready: qcount(s, qi, .Ready),
+            reserved: qcount(s, qi, .Reserved),
+            delayed: qcount(s, qi, .Delayed),
+            done: qcount(s, qi, .Done),
+            failed: qcount(s, qi, .Failed),
+            dead: qcount(s, qi, .Dead),
+            oldest_ready_age_ms: age,
+        }
+        ready = ready + qs.ready
+        reserved = reserved + qs.reserved
+        delayed = delayed + qs.delayed
+        done = done + qs.done
+        failed = failed + qs.failed
+        dead = dead + qs.dead
+        if age > oldest { oldest = age }
+        out.push(qs)
+    }
+    Stats {
+        jobs: s.jobs.len(),
+        ready: ready,
+        reserved: reserved,
+        delayed: delayed,
+        done: done,
+        failed: failed,
+        dead: dead,
+        enqueued: s.counters.enqueued,
+        acked: s.counters.acked,
+        fail_attempts: s.counters.failed,
+        dead_total: s.counters.dead,
+        reaped: s.counters.reaped,
+        retried: s.counters.retried,
+        promoted: s.counters.promoted,
+        oldest_ready_age_ms: oldest,
+        log_bytes: s.log.len(),
+        records: s.seq,
+        queues: out,
+    }
+}
+
+/// Deterministic text rendering of every observable job field and counter, for replay-equality
+/// tests. Job order is by ascending id.
+pub fn qs_fingerprint(s: QueueState) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(1024u64)
+    b.push_str("next=")
+    b.push_u64(s.next_id)
+    b.push_str(" seq=")
+    b.push_u64(s.seq)
+    b.push_str(" c=")
+    b.push_u64(s.counters.enqueued)
+    b.push_str(",")
+    b.push_u64(s.counters.reserved)
+    b.push_str(",")
+    b.push_u64(s.counters.acked)
+    b.push_str(",")
+    b.push_u64(s.counters.failed)
+    b.push_str(",")
+    b.push_u64(s.counters.dead)
+    b.push_str(",")
+    b.push_u64(s.counters.reaped)
+    b.push_str(",")
+    b.push_u64(s.counters.retried)
+    b.push_str(",")
+    b.push_u64(s.counters.promoted)
+    for qi in 0..s.qnames.len() {
+        b.push_str("\nQ ")
+        b.push_str(s.qnames[qi].queue)
+        for k in 0..6u64 {
+            b.push_str(" ")
+            b.push_u64(s.qnames[qi].c[k])
+        }
+    }
+    let id: u64 = 1u64
+    loop {
+        if id >= s.next_id { break }
+        match get_job(s, id) {
+            .Some(j) => {
+                b.push_str("\nJ ")
+                b.push_u64(j.id)
+                b.push_str(" ")
+                b.push_str(j.queue)
+                b.push_str(" ")
+                b.push_u64(j.priority.to_i64().to_u64())
+                b.push_str(" ")
+                b.push_u64(j.run_at_ms)
+                b.push_str(" ")
+                b.push_u64(j.attempts.to_u64())
+                b.push_str(" ")
+                b.push_u64(j.max_attempts.to_u64())
+                b.push_str(" ")
+                b.push_u64(j.lease_until_ms)
+                b.push_str(" ")
+                b.push_str(state_name(j.state))
+                b.push_str(" [")
+                b.push_str(j.worker)
+                b.push_str("] [")
+                b.push_str(j.result)
+                b.push_str("] ")
+                b.push_u64(j.created_ms)
+                b.push_str(" ")
+                b.push_u64(j.finished_ms)
+                b.push_str(" <")
+                b.push_str(j.payload)
+                b.push_str(">")
+            }
+            .None => {}
+        }
+        id = id + 1u64
+    }
+    b.finish()
+}

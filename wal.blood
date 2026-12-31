@@ -1,0 +1,234 @@
+namespace bloodqueue
+
+/// WAL record kinds. Every mutation of the queue state is one framed record.
+pub const RK_ENQUEUE: u8 = 1u8
+pub const RK_RESERVE: u8 = 2u8
+pub const RK_ACK: u8 = 3u8
+pub const RK_FAIL: u8 = 4u8
+pub const RK_DEAD: u8 = 5u8
+pub const RK_REQUEUE: u8 = 6u8
+pub const RK_RETRY: u8 = 7u8
+pub const RK_PROMOTE: u8 = 8u8
+
+/// Framed record layout: `[u32 body_len][u32 crc32][u8 kind][payload]`.
+/// `body_len` counts the kind byte plus the payload. CRC32 (IEEE, reflected) covers both.
+pub const REC_HEADER: u64 = 8u64
+
+priv fn build_crc_table() -> [u32; 256] {
+    let t: [u32; 256] = [0u32; 256]
+    for i in 0..256u64 {
+        let c: u32 = i.to_u32()
+        for _j in 0..8u64 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1u32) ^ 0xEDB88320u32
+            } else {
+                c = c >> 1u32
+            }
+        }
+        t[i] = c
+    }
+    t
+}
+
+pub const CRC_TABLE: [u32; 256] = build_crc_table()
+
+/// Table-driven IEEE CRC32 (polynomial 0xEDB88320, reflected).
+pub fn crc32(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for i in 0..bytes.len {
+        let b: u32 = bytes[i].to_u32()
+        let idx: u64 = ((crc ^ b) & 255u32).to_u64()
+        crc = CRC_TABLE[idx] ^ (crc >> 8u32)
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+/// Wraps `kind` + `payload` in the CRC32-framed record envelope.
+pub fn frame_record(kind: u8, payload: Vec<u8>) -> Vec<u8> {
+    let body_len: u64 = 1u64 + payload.len()
+    let body: Vec<u8> = Vec.with_capacity<u8>(body_len)
+    body.push_byte(kind)
+    body.push_bytes(payload.view_of())
+    let crc: u32 = crc32(body.view_of())
+    let out: Vec<u8> = Vec.with_capacity<u8>(REC_HEADER + body_len)
+    out.push_u32_le(body_len.to_u32())
+    out.push_u32_le(crc)
+    out.push_bytes(body.view_of())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Record payload encoders (all fields little-endian, strings u32 length-prefixed).
+// ---------------------------------------------------------------------------
+
+pub fn rec_enqueue(id: u64, queue: str, prio: i32, run_at_ms: u64, max_attempts: u32, created_ms: u64, payload: str) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity<u8>(32u64 + queue.len() + payload.len())
+    p.push_u64_le(id)
+    wr_str(mut p, queue)
+    p.push_u32_le(prio.to_u32())
+    p.push_u64_le(run_at_ms)
+    p.push_u32_le(max_attempts)
+    p.push_u64_le(created_ms)
+    wr_str(mut p, payload)
+    frame_record(RK_ENQUEUE, p)
+}
+
+pub fn rec_reserve(id: u64, worker: str, lease_until_ms: u64) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity<u8>(20u64 + worker.len())
+    p.push_u64_le(id)
+    wr_str(mut p, worker)
+    p.push_u64_le(lease_until_ms)
+    frame_record(RK_RESERVE, p)
+}
+
+pub fn rec_ack(id: u64, at_ms: u64, result: str) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity<u8>(20u64 + result.len())
+    p.push_u64_le(id)
+    p.push_u64_le(at_ms)
+    wr_str(mut p, result)
+    frame_record(RK_ACK, p)
+}
+
+pub fn rec_fail(id: u64, retry_at_ms: u64, at_ms: u64, err: str) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity<u8>(28u64 + err.len())
+    p.push_u64_le(id)
+    p.push_u64_le(retry_at_ms)
+    p.push_u64_le(at_ms)
+    wr_str(mut p, err)
+    frame_record(RK_FAIL, p)
+}
+
+pub fn rec_dead(id: u64, at_ms: u64, err: str) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity<u8>(20u64 + err.len())
+    p.push_u64_le(id)
+    p.push_u64_le(at_ms)
+    wr_str(mut p, err)
+    frame_record(RK_DEAD, p)
+}
+
+pub fn rec_requeue(id: u64, at_ms: u64, err: str) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity<u8>(20u64 + err.len())
+    p.push_u64_le(id)
+    p.push_u64_le(at_ms)
+    wr_str(mut p, err)
+    frame_record(RK_REQUEUE, p)
+}
+
+pub fn rec_promote(id: u64) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    p.push_u64_le(id)
+    frame_record(RK_PROMOTE, p)
+}
+
+pub fn rec_retry(id: u64, at_ms: u64) -> Vec<u8> {
+    let p: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    p.push_u64_le(id)
+    p.push_u64_le(at_ms)
+    frame_record(RK_RETRY, p)
+}
+
+// ---------------------------------------------------------------------------
+// Scanning
+// ---------------------------------------------------------------------------
+
+pub struct WalRecord {
+    pub kind: u8,
+    pub payload: Vec<u8>,
+}
+
+/// Result of scanning a log buffer: valid records, the bytes left over after the last good
+/// record (a torn tail from a crash mid-append, or a corrupt record), and the valid prefix length.
+pub struct WalScan {
+    pub records: Vec<WalRecord>,
+    pub torn_bytes: u64,
+    pub valid_bytes: u64,
+}
+
+/// Scans a WAL buffer from offset 0. The first record that is short, has a bad length or fails
+/// its CRC32 stops the scan; everything from there on is reported as `torn_bytes` and ignored,
+/// so a crash in the middle of an append never loses earlier committed records.
+pub fn wal_scan(bytes: [u8]) -> WalScan {
+    let records: Vec<WalRecord> = Vec.new<WalRecord>()
+    let pos: u64 = 0u64
+    let torn: u64 = 0u64
+    loop {
+        if pos + REC_HEADER > bytes.len {
+            torn = bytes.len - pos
+            break
+        }
+        let blen: u64 = load_u32_le(bytes, pos).to_u64()
+        if blen < 1u64 {
+            torn = bytes.len - pos
+            break
+        }
+        let end: u64 = pos + REC_HEADER + blen
+        if end > bytes.len {
+            torn = bytes.len - pos
+            break
+        }
+        let want_crc: u32 = load_u32_le(bytes, pos + 4u64)
+        let body_start: u64 = pos + REC_HEADER
+        let body: [u8] = bytes[body_start..end]
+        if crc32(body) != want_crc {
+            torn = bytes.len - pos
+            break
+        }
+        let kind: u8 = bytes[body_start]
+        let payload: Vec<u8> = Vec.with_capacity<u8>(blen - 1u64)
+        if blen > 1u64 {
+            payload.push_bytes(bytes[body_start + 1u64..end])
+        }
+        records.push(WalRecord { kind: kind, payload: payload })
+        pos = end
+    }
+    WalScan { records: records, torn_bytes: torn, valid_bytes: pos }
+}
+
+test "crc32 known vector" {
+    let v: Vec<u8> = std.bytes.of_str("123456789")
+    assert crc32(v.view_of()) == 0xCBF43926u32
+    let empty: Vec<u8> = Vec.new<u8>()
+    assert crc32(empty.view_of()) == 0u32
+}
+
+test "record round trip and torn tail" {
+    let rec: Vec<u8> = rec_enqueue(7u64, "default", 3, 1000u64, 5u32, 900u64, "hello")
+    let scan: WalScan = wal_scan(rec.view_of())
+    assert scan.records.len() == 1u64
+    assert scan.records[0].kind == RK_ENQUEUE
+    assert scan.torn_bytes == 0u64
+    assert scan.valid_bytes == rec.len()
+
+    // append half a header and half a body: both are torn, the good record survives
+    let log: Vec<u8> = Vec.with_capacity<u8>(rec.len() + 40u64)
+    log.push_bytes(rec.view_of())
+    let good_len: u64 = rec.len()
+    let second: Vec<u8> = rec_ack(7u64, 2000u64, "ok")
+    log.push_bytes(second.view_of()[0u64..3u64])
+    let s1: WalScan = wal_scan(log.view_of())
+    assert s1.records.len() == 1u64
+    assert s1.torn_bytes == 3u64
+    assert s1.valid_bytes == good_len
+
+    // a full second record with a corrupted payload byte is rejected
+    let log2: Vec<u8> = Vec.with_capacity<u8>(good_len + second.len())
+    log2.push_bytes(rec.view_of())
+    log2.push_bytes(second.view_of())
+    log2[good_len + 10u64] = log2[good_len + 10u64] ^ 0xFFu8
+    let s2: WalScan = wal_scan(log2.view_of())
+    assert s2.records.len() == 1u64
+    assert s2.torn_bytes == second.len()
+    assert s2.valid_bytes == good_len
+}
+
+test "empty and truncated logs" {
+    let empty: Vec<u8> = Vec.new<u8>()
+    let s: WalScan = wal_scan(empty.view_of())
+    assert s.records.len() == 0u64
+    assert s.torn_bytes == 0u64
+    assert s.valid_bytes == 0u64
+    let junk: Vec<u8> = std.bytes.of_str("not a wal record at all")
+    let s2: WalScan = wal_scan(junk.view_of())
+    assert s2.records.len() == 0u64
+    assert s2.torn_bytes == junk.len()
+}
