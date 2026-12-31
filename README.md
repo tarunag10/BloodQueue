@@ -277,3 +277,7 @@ reserves.
 - Delayed-job timer wheel per queue instead of one global delayed heap.
 - Two listeners (queue daemon + separate admin/UI port) and signal-driven clean shutdown snapshot.
 - Optional per-queue worker pools, command timeouts, and structured worker results.
+
+## BloodWorks
+
+Part of the [BloodWorks](https://github.com/tarunag10/BloodWorks) Blood fleet (hub README, catalog and the generated per-repo verification ledger: [docs/FLEET_VERIFICATION.md](https://github.com/tarunag10/BloodWorks/blob/main/docs/FLEET_VERIFICATION.md)).
