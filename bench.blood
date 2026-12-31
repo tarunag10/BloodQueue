@@ -1,0 +1,141 @@
+namespace bloodqueue
+
+/// In-process pure-engine benchmark: n enqueue + n (reserve + ack) cycles on one queue, then a
+/// full replay of the WAL buffer and a snapshot encode. Prints one JSON line.
+pub fn bench_json(n: u64) -> str needs { std.sys.Host } {
+    let s: QueueState = qs_new()
+    let t_now: u64 = 1000000u64
+    let t0: u64 = std.perf.now_ns()
+    for i in 0..n {
+        let pl: str = "job-${i}"
+        let _ = q_enqueue(mut s, "default", pl, 0, 0u64, 3u32, t_now) ?? 0u64
+    }
+    let t1: u64 = std.perf.now_ns()
+    let lats: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _i in 0..n {
+        let a: u64 = std.perf.now_ns()
+        match q_reserve(mut s, "default", "w1", 30000u64, t_now) {
+            .Some(x) => {
+                let _ = q_ack(mut s, x.id, "ok", t_now)
+            }
+            .None => {}
+        }
+        let b: u64 = std.perf.now_ns()
+        lats.push(b - a)
+    }
+    let t2: u64 = std.perf.now_ns()
+    let p50: u64 = 0u64
+    let p99: u64 = 0u64
+    let max_ns: u64 = 0u64
+    if lats.len() > 0u64 {
+        lats.sort_u64()
+        p50 = lats[(lats.len() * 50u64) / 100u64]
+        let i99: u64 = (lats.len() * 99u64) / 100u64
+        p99 = lats[if i99 >= lats.len() { lats.len() - 1u64 } else { i99 }]
+        max_ns = lats[lats.len() - 1u64]
+    }
+    let log_bytes: u64 = s.log.len()
+    let r0: u64 = std.perf.now_ns()
+    let back: QueueState = replay(s.log.view_of())
+    let r1: u64 = std.perf.now_ns()
+    let sn0: u64 = std.perf.now_ns()
+    let snap: Vec<u8> = qs_snapshot(s, 0u64)
+    let sn1: u64 = std.perf.now_ns()
+    let snap_bytes: u64 = snap.len()
+    let st: Stats = qs_stats(mut s, t_now)
+    let total: u64 = t2 - t0
+    let ops: u64 = n * 3u64
+    let b: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    b.push_str("{\"n\":")
+    b.push_u64(n)
+    b.push_str(",\"ops\":")
+    b.push_u64(ops)
+    b.push_str(",\"enqueue_ns\":")
+    b.push_u64(t1 - t0)
+    b.push_str(",\"reserve_ack_ns\":")
+    b.push_u64(t2 - t1)
+    b.push_str(",\"total_ns\":")
+    b.push_u64(total)
+    b.push_str(",\"ops_per_sec\":")
+    b.push_u64(if total > 0u64 { (ops * 1000000000u64) / total } else { 0u64 })
+    b.push_str(",\"p50_ns\":")
+    b.push_u64(p50)
+    b.push_str(",\"p99_ns\":")
+    b.push_u64(p99)
+    b.push_str(",\"max_ns\":")
+    b.push_u64(max_ns)
+    b.push_str(",\"replay_ns\":")
+    b.push_u64(r1 - r0)
+    b.push_str(",\"snapshot_ns\":")
+    b.push_u64(sn1 - sn0)
+    b.push_str(",\"log_bytes\":")
+    b.push_u64(log_bytes)
+    b.push_str(",\"snap_bytes\":")
+    b.push_u64(snap_bytes)
+    b.push_str(",\"records\":")
+    b.push_u64(s.seq)
+    b.push_str(",\"replayed\":")
+    b.push_u64(back.jobs.len())
+    b.push_str(",\"done\":")
+    b.push_u64(st.done)
+    b.push_str(",\"replayed_and_snapshot\":true}")
+    b.finish()
+}
+
+/// Durable benchmark through the file store: n enqueue + n (reserve + ack) with one WAL append
+/// (and fsync when `durable`) per record. `dir` must be empty; it is created if missing.
+pub fn bench_durable_json(n: u64, dir: str, durable: bool) -> str needs { std.sys.Host } {
+    try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+    let st: Store = store_open(dir, durable, 3600000u64)
+    let t_now: u64 = 1000000u64
+    let t0: u64 = std.perf.now_ns()
+    for i in 0..n {
+        let pl: str = "job-${i}"
+        let _ = try { store_enqueue(mut st, "default", pl, 0, 0u64, 3u32, t_now)? } catch {
+            QError { code, msg } => {
+                let _ = code
+                let _ = msg
+                0u64
+            }
+        }
+    }
+    let t1: u64 = std.perf.now_ns()
+    for _i in 0..n {
+        match store_reserve(mut st, "default", "w1", 30000u64, t_now) {
+            .Some(x) => {
+                let _ = store_ack(mut st, x.id, "ok", t_now)
+            }
+            .None => {}
+        }
+    }
+    let t2: u64 = std.perf.now_ns()
+    let total: u64 = t2 - t0
+    let ops: u64 = n * 3u64
+    let b: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    b.push_str("{\"n\":")
+    b.push_u64(n)
+    b.push_str(",\"ops\":")
+    b.push_u64(ops)
+    b.push_str(",\"durable\":")
+    if durable { b.push_str("true") } else { b.push_str("false") }
+    b.push_str(",\"enqueue_ns\":")
+    b.push_u64(t1 - t0)
+    b.push_str(",\"reserve_ack_ns\":")
+    b.push_u64(t2 - t1)
+    b.push_str(",\"total_ns\":")
+    b.push_u64(total)
+    b.push_str(",\"ops_per_sec\":")
+    b.push_u64(if total > 0u64 { (ops * 1000000000u64) / total } else { 0u64 })
+    b.push_str(",\"flushes\":")
+    b.push_u64(st.flushes)
+    b.push_str(",\"bytes_written\":")
+    b.push_u64(st.bytes_written)
+    b.push_str(",\"snapshots\":")
+    b.push_u64(st.snapshots)
+    b.push_str(",\"io_errors\":")
+    b.push_u64(st.io_errors)
+    b.push_str(",\"served\":")
+    b.push_u64(st.q.counters.acked)
+    b.push_str("}")
+    b.finish()
+}

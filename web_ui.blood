@@ -1,0 +1,211 @@
+namespace bloodqueue
+
+/// Inline dark dashboard: stat cards, per-queue table, dead-letter table with retry, enqueue
+/// form and a "run a demo worker tick" button. No CDN, no build step.
+pub const INDEX_HTML: str = r###"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BloodQueue</title>
+<style>
+  :root { --bg: #0e0f12; --card: #16181d; --line: #272b35; --fg: #e8eaef; --muted: #8b92a2; --accent: #e05252; --ok: #4bbf73; --warn: #e0a852; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1080px; margin: 28px auto; padding: 0 16px; }
+  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: 22px; margin: 0; letter-spacing: .2px; }
+  h2 { font-size: 14px; margin: 0 0 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .8px; }
+  .sub { color: var(--muted); font-size: 13px; margin: 2px 0 18px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); margin-right: 6px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .card .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .7px; }
+  .card .value { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .card.ready .value { color: #6ea8fe; } .card.reserved .value { color: var(--warn); }
+  .card.done .value { color: var(--ok); } .card.dead .value { color: var(--accent); }
+  .panel { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 16px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .6px; }
+  input, select, button { font: inherit; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: #0e0f12; color: inherit; }
+  input:focus { outline: 1px solid #3a4050; }
+  button { background: var(--accent); border-color: var(--accent); color: #fff; cursor: pointer; font-weight: 600; }
+  button.ghost { background: transparent; border-color: var(--line); color: var(--fg); font-weight: 500; }
+  button.small { padding: 3px 8px; font-size: 12px; }
+  button:hover { filter: brightness(1.08); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: .6px; padding: 6px 8px 6px 0; border-bottom: 1px solid var(--line); }
+  td { padding: 6px 8px 6px 0; border-bottom: 1px solid #1c1f26; vertical-align: top; font-variant-numeric: tabular-nums; }
+  td.num, th.num { text-align: right; padding-right: 12px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .pill { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--line); }
+  .pill.dead { border-color: var(--accent); color: var(--accent); }
+  #status { font-size: 12px; color: var(--muted); margin-top: 8px; min-height: 16px; }
+  .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+  pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>BloodQueue</h1>
+    <span class="sub" style="margin:0"><span class="dot"></span><span id="health">connecting&hellip;</span></span>
+  </header>
+  <p class="sub">Durable job queue &mdash; CRC32 WAL, binary-heap scheduler, leases, retries, dead letters. Native Blood engine, HTTP API and UI in one binary.</p>
+
+  <div class="cards">
+    <div class="card ready"><div class="label">Ready</div><div class="value" id="c-ready">0</div></div>
+    <div class="card reserved"><div class="label">Reserved</div><div class="value" id="c-reserved">0</div></div>
+    <div class="card"><div class="label">Delayed</div><div class="value" id="c-delayed">0</div></div>
+    <div class="card done"><div class="label">Done</div><div class="value" id="c-done">0</div></div>
+    <div class="card dead"><div class="label">Dead</div><div class="value" id="c-dead">0</div></div>
+    <div class="card"><div class="label">Done/s</div><div class="value" id="c-rate">0</div></div>
+    <div class="card"><div class="label">Enqueued</div><div class="value" id="c-enq">0</div></div>
+    <div class="card"><div class="label">Oldest ready</div><div class="value" id="c-age">0s</div></div>
+  </div>
+
+  <div class="panel">
+    <h2>Enqueue a job</h2>
+    <form id="enq" class="row">
+      <div class="field"><label>queue</label><input id="f-queue" value="default" size="10" autocomplete="off"></div>
+      <div class="field" style="flex:1;min-width:240px"><label>payload</label><input id="f-payload" placeholder="echo hello" style="width:100%" autocomplete="off"></div>
+      <div class="field"><label>priority</label><input id="f-priority" value="0" size="5" autocomplete="off"></div>
+      <div class="field"><label>delay ms</label><input id="f-delay" value="0" size="6" autocomplete="off"></div>
+      <div class="field"><label>max attempts</label><input id="f-max" value="3" size="5" autocomplete="off"></div>
+      <button type="submit">Enqueue</button>
+    </form>
+    <div class="row" style="margin-top:10px">
+      <button type="button" class="ghost" id="btn-tick">Run a demo worker tick</button>
+      <button type="button" class="ghost" id="btn-reap">Reap expired leases</button>
+      <button type="button" class="ghost" id="btn-compact">Snapshot + compact</button>
+    </div>
+    <div id="status"></div>
+  </div>
+
+  <div class="panel">
+    <h2>Queues</h2>
+    <table>
+      <thead><tr><th>queue</th><th class="num">ready</th><th class="num">reserved</th><th class="num">delayed</th><th class="num">done</th><th class="num">failed</th><th class="num">dead</th><th class="num">oldest ready</th></tr></thead>
+      <tbody id="queues"></tbody>
+    </table>
+    <div class="empty" id="queues-empty">no queues yet</div>
+  </div>
+
+  <div class="panel">
+    <h2>Dead letters</h2>
+    <table>
+      <thead><tr><th class="num">id</th><th>queue</th><th class="num">attempts</th><th>error</th><th>payload</th><th></th></tr></thead>
+      <tbody id="dead"></tbody>
+    </table>
+    <div class="empty" id="dead-empty">no dead letters</div>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const statusEl = $('status');
+let busy = false;
+
+function setText(id, v) { $(id).textContent = String(v); }
+
+function age(ms) {
+  if (!ms) return '0s';
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + 'm ' + (s % 60) + 's';
+  return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+}
+
+async function refresh() {
+  try {
+    const [statsRes, queuesRes, deadRes] = await Promise.all([
+      fetch('/api/stats'), fetch('/api/queues'), fetch('/api/dead?limit=50')
+    ]);
+    if (!statsRes.ok) { throw new Error('stats ' + statsRes.status); }
+    const st = await statsRes.json();
+    const queues = await queuesRes.json();
+    const dead = await deadRes.json();
+    setText('health', 'ok \u00b7 ' + st.jobs + ' jobs \u00b7 ' + st.records + ' records \u00b7 ' + (st.persist ? 'durable' : 'in-memory'));
+    setText('c-ready', st.ready); setText('c-reserved', st.reserved); setText('c-delayed', st.delayed);
+    setText('c-done', st.done); setText('c-dead', st.dead); setText('c-rate', st.done_per_sec);
+    setText('c-enq', st.enqueued); setText('c-age', age(st.oldest_ready_age_ms));
+    $('c-enq').parentElement.title = 'failed attempts: ' + st.fail_attempts + ' \u00b7 reaped: ' + st.reaped + ' \u00b7 retried: ' + st.retried + ' \u00b7 promoted: ' + st.promoted;
+
+    const qb = $('queues'); qb.textContent = '';
+    $('queues-empty').style.display = queues.length ? 'none' : 'block';
+    for (const q of queues) {
+      const tr = document.createElement('tr');
+      const cells = [q.queue, q.ready, q.reserved, q.delayed, q.done, q.failed, q.dead, age(q.oldest_ready_age_ms)];
+      cells.forEach((v, i) => {
+        const td = document.createElement('td');
+        td.textContent = String(v);
+        if (i > 0) td.className = 'num';
+        if (i === 0) td.className = 'mono';
+        tr.appendChild(td);
+      });
+      qb.appendChild(tr);
+    }
+
+    const db = $('dead'); db.textContent = '';
+    $('dead-empty').style.display = dead.length ? 'none' : 'block';
+    for (const j of dead) {
+      const tr = document.createElement('tr');
+      const tdId = document.createElement('td'); tdId.className = 'num mono'; tdId.textContent = String(j.id);
+      const tdQ = document.createElement('td'); tdQ.className = 'mono'; tdQ.textContent = j.queue;
+      const tdA = document.createElement('td'); tdA.className = 'num'; tdA.textContent = j.attempts + '/' + j.max_attempts;
+      const tdE = document.createElement('td'); tdE.className = 'mono'; tdE.textContent = j.result || '';
+      const tdP = document.createElement('td'); tdP.className = 'mono muted'; tdP.textContent = j.payload;
+      const tdB = document.createElement('td');
+      const btn = document.createElement('button'); btn.className = 'small'; btn.textContent = 'Retry';
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        const r = await fetch('/api/dead/' + j.id + '/retry', { method: 'POST' });
+        statusEl.textContent = r.ok ? ('job ' + j.id + ' requeued') : ('retry failed: ' + r.status);
+        refresh();
+      });
+      tdB.appendChild(btn);
+      [tdId, tdQ, tdA, tdE, tdP, tdB].forEach((td) => tr.appendChild(td));
+      db.appendChild(tr);
+    }
+  } catch (e) {
+    setText('health', 'unreachable: ' + e.message);
+  }
+}
+
+$('enq').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const body = {
+    queue: $('f-queue').value || 'default',
+    payload: $('f-payload').value,
+    priority: parseInt($('f-priority').value || '0', 10),
+    delay_ms: parseInt($('f-delay').value || '0', 10),
+    max_attempts: parseInt($('f-max').value || '3', 10)
+  };
+  const r = await fetch('/api/jobs', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const txt = await r.text();
+  statusEl.textContent = r.ok ? ('enqueued: ' + txt) : ('error ' + r.status + ': ' + txt);
+  if (r.ok) { $('f-payload').value = ''; }
+  refresh();
+});
+
+async function post(url, label) {
+  if (busy) return;
+  busy = true;
+  try {
+    const r = await fetch(url, { method: 'POST' });
+    const txt = await r.text();
+    statusEl.textContent = label + ': ' + txt;
+  } finally { busy = false; refresh(); }
+}
+$('btn-tick').addEventListener('click', () => post('/api/worker/tick', 'tick'));
+$('btn-reap').addEventListener('click', () => post('/api/reap', 'reap'));
+$('btn-compact').addEventListener('click', () => post('/api/compact', 'compact'));
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
+"###

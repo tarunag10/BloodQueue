@@ -1,0 +1,497 @@
+namespace bloodqueue
+
+@derive(std.Json)
+struct EnqueueReq {
+    queue: str = "default",
+    payload: str = "",
+    priority: i32 = 0,
+    delay_ms: u64 = 0,
+    max_attempts: u32 = 3,
+}
+
+@derive(std.Json)
+struct ReserveReq {
+    queue: str = "default",
+    worker: str = "w1",
+    lease_ms: u64 = 30000,
+}
+
+@derive(std.Json)
+struct AckReq {
+    result: str = "ok",
+}
+
+@derive(std.Json)
+struct FailReq {
+    error: str = "failed",
+}
+
+/// Server state shared by the HTTP layer and the in-process workers.
+pub struct SrvState {
+    pub st: Store,
+    pub demo_cmd: str,
+    pub worker_queues: Vec<str>,
+    pub worker_lease_ms: u64,
+    pub workers: u64,
+    pub started_ns: u64,
+    pub ticks: u64,
+    pub tick_ok: u64,
+    pub tick_fail: u64,
+    pub rate_ts_ms: u64,
+    pub rate_acked: u64,
+    pub done_per_sec: u64,
+}
+
+pub fn now_ms() -> u64 {
+    std.perf.now_ns() / 1000000u64
+}
+
+pub fn mem_state(demo_cmd: str, move queues: Vec<str>, lease_ms: u64, workers: u64) -> SrvState {
+    SrvState {
+        st: store_memory(),
+        demo_cmd: demo_cmd.clone(),
+        worker_queues: queues,
+        worker_lease_ms: lease_ms,
+        workers: workers,
+        started_ns: std.perf.now_ns(),
+        ticks: 0u64,
+        tick_ok: 0u64,
+        tick_fail: 0u64,
+        rate_ts_ms: 0u64,
+        rate_acked: 0u64,
+        done_per_sec: 0u64,
+    }
+}
+
+pub fn disk_state(dir: str, durable: bool, retention_ms: u64, demo_cmd: str, move queues: Vec<str>, lease_ms: u64, workers: u64) -> SrvState needs { std.sys.Fs } {
+    SrvState {
+        st: store_open(dir, durable, retention_ms),
+        demo_cmd: demo_cmd.clone(),
+        worker_queues: queues,
+        worker_lease_ms: lease_ms,
+        workers: workers,
+        started_ns: std.perf.now_ns(),
+        ticks: 0u64,
+        tick_ok: 0u64,
+        tick_fail: 0u64,
+        rate_ts_ms: 0u64,
+        rate_acked: 0u64,
+        done_per_sec: 0u64,
+    }
+}
+
+pub fn routes() -> Vec<http.Endpoint> {
+    [
+        http.get_route("/"),
+        http.get_route("/api/health"),
+        http.post_route("/api/jobs"),
+        http.post_route("/api/jobs/reserve"),
+        http.post_route("/api/jobs/{id}/ack"),
+        http.post_route("/api/jobs/{id}/fail"),
+        http.get_route("/api/jobs/{id}"),
+        http.get_route("/api/queues"),
+        http.get_route("/api/stats"),
+        http.get_route("/api/dead"),
+        http.post_route("/api/dead/{id}/retry"),
+        http.post_route("/api/reap"),
+        http.post_route("/api/worker/tick"),
+        http.post_route("/api/compact"),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// JSON rendering
+// ---------------------------------------------------------------------------
+
+/// Escapes a string for a JSON string literal (quotes, backslash, control bytes).
+pub fn json_escape(s: str) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(s.len() + 8u64)
+    let hex: str = "0123456789abcdef"
+    let start: u64 = 0u64
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 34u8 || c == 92u8 || c < 32u8 {
+            if i > start { b.push_str(s[start..i]) }
+            if c == 34u8 {
+                b.push_str("\\\"")
+            } else if c == 92u8 {
+                b.push_str("\\\\")
+            } else if c == 10u8 {
+                b.push_str("\\n")
+            } else if c == 13u8 {
+                b.push_str("\\r")
+            } else if c == 9u8 {
+                b.push_str("\\t")
+            } else {
+                let hi: u64 = (c >> 4u8).to_u64()
+                let lo: u64 = (c & 15u8).to_u64()
+                b.push_str("\\u00")
+                b.push_str(hex[hi..hi + 1u64])
+                b.push_str(hex[lo..lo + 1u64])
+            }
+            start = i + 1u64
+        }
+    }
+    if start < s.len() { b.push_str(s[start..s.len()]) }
+    b.finish()
+}
+
+pub fn job_json(j: Job) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(320u64 + j.payload.len() + j.result.len())
+    b.push_str("{\"id\":${j.id},\"queue\":\"")
+    b.push_str(json_escape(j.queue))
+    b.push_str("\",\"payload\":\"")
+    b.push_str(json_escape(j.payload))
+    b.push_str("\",\"priority\":${j.priority},\"run_at_ms\":${j.run_at_ms},\"attempts\":${j.attempts},\"max_attempts\":${j.max_attempts},\"lease_until_ms\":${j.lease_until_ms},\"state\":\"")
+    b.push_str(state_name(j.state))
+    b.push_str("\",\"worker\":\"")
+    b.push_str(json_escape(j.worker))
+    b.push_str("\",\"result\":\"")
+    b.push_str(json_escape(j.result))
+    b.push_str("\",\"created_ms\":${j.created_ms},\"finished_ms\":${j.finished_ms}}")
+    b.finish()
+}
+
+fn queue_row_json(q: QStat) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(160u64)
+    b.push_str("{\"queue\":\"")
+    b.push_str(json_escape(q.queue))
+    b.push_str("\",\"ready\":${q.ready},\"reserved\":${q.reserved},\"delayed\":${q.delayed},\"done\":${q.done},\"failed\":${q.failed},\"dead\":${q.dead},\"oldest_ready_age_ms\":${q.oldest_ready_age_ms}}")
+    b.finish()
+}
+
+pub fn queues_json(st: Stats) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(64u64 + st.queues.len() * 96u64)
+    b.push_str("[")
+    for i in 0..st.queues.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str(queue_row_json(st.queues[i]))
+    }
+    b.push_str("]")
+    b.finish()
+}
+
+pub fn stats_json(st: Stats, persist: bool, uptime_ms: u64, done_per_sec: u64, workers: u64, worker_cmd: str) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(420u64)
+    b.push_str("{\"ok\":true,\"service\":\"bloodqueue\",\"jobs\":${st.jobs},\"ready\":${st.ready},\"reserved\":${st.reserved},\"delayed\":${st.delayed},\"done\":${st.done},\"failed\":${st.failed},\"dead\":${st.dead},\"enqueued\":${st.enqueued},\"acked\":${st.acked},\"fail_attempts\":${st.fail_attempts},\"dead_total\":${st.dead_total},\"reaped\":${st.reaped},\"retried\":${st.retried},\"promoted\":${st.promoted},\"oldest_ready_age_ms\":${st.oldest_ready_age_ms},\"log_bytes\":${st.log_bytes},\"records\":${st.records},\"done_per_sec\":${done_per_sec},\"persist\":")
+    if persist { b.push_str("true") } else { b.push_str("false") }
+    b.push_str(",\"uptime_ms\":${uptime_ms},\"workers\":${workers},\"worker_cmd\":\"")
+    b.push_str(json_escape(worker_cmd))
+    b.push_str("\"}")
+    b.finish()
+}
+
+priv fn error_json(code: str, msg: str) -> str {
+    "{\"error\":\"${json_escape(code)}\",\"detail\":\"${json_escape(msg)}\"}"
+}
+
+priv fn json_res(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+priv fn err_status(code: str) -> u16 {
+    if code == "payload_too_large" { 413u16 } else if code == "too_many_jobs" { 507u16 } else { 400u16 }
+}
+
+priv fn parse_id(s: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(s)?) } catch { _ => .None }
+}
+
+// ---------------------------------------------------------------------------
+// Job command execution (shared by the demo tick and the in-process workers)
+// ---------------------------------------------------------------------------
+
+pub struct CmdOutcome {
+    pub ok: bool,
+    pub out: str,
+}
+
+/// Runs `cmd` through `sh -c` after substituting `{payload}`; a zero exit is success, any other
+/// exit or spawn failure is a failure with the captured output.
+pub fn run_template(cmd: str, payload: str) -> CmdOutcome needs { std.sys.Process } {
+    let line: str = std.text.replace(cmd, "{payload}", payload)
+    let c: std.sys.Command = std.sys.command("sh")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, line)
+    let res: std.sys.Output = std.sys.Process.run_status(c) catch {
+        _ => return CmdOutcome { ok: false, out: "spawn failed".clone() }
+    }
+    let ok: bool = match res.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    let text: str = if ok { res.stdout.clone() } else { res.stderr.clone() }
+    let clipped: str = clip(text, 400u64)
+    CmdOutcome { ok: ok, out: clipped }
+}
+
+priv fn clip(s: str, n: u64) -> str {
+    let t: str = s.trim()
+    if t.len() <= n { return t }
+    t[0u64..n].clone()
+}
+
+/// Reserves one job from the configured queues and executes it (one worker tick) as `worker_name`.
+pub fn run_tick_named(state: std.sync.Shared<std.sync.Mutex<SrvState>>, worker_name: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let now: u64 = now_ms()
+    let picked: Option<Job> = std.sync.Shared.with_mutex(state, { mut s =>
+        let got: Option<Job> = .None
+        let i: u64 = 0u64
+        loop {
+            if i >= s.worker_queues.len() { break }
+            let q: str = s.worker_queues[i].clone()
+            match store_reserve(mut s.st, q, worker_name, s.worker_lease_ms, now) {
+                .Some(j) => {
+                    got = .Some(j)
+                    break
+                }
+                .None => {}
+            }
+            i = i + 1u64
+        }
+        got
+    })
+    let job: Job = match picked {
+        .Some(j) => j,
+        .None => return "{\"ran\":false,\"reason\":\"no_ready_job\"}",
+    }
+    let template: str = std.sync.Shared.with_mutex(state, { s => s.demo_cmd.clone() })
+    let res: CmdOutcome = run_template(template, job.payload)
+    let now2: u64 = now_ms()
+    if res.ok {
+        let _ = std.sync.Shared.with_mutex(state, { mut s =>
+            let j: Option<Job> = store_ack(mut s.st, job.id, res.out.clone(), now2)
+            let _ = j
+            s.ticks = s.ticks + 1u64
+            s.tick_ok = s.tick_ok + 1u64
+        })
+        "{\"ran\":true,\"id\":${job.id},\"ok\":true,\"state\":\"done\",\"output\":\"${json_escape(res.out)}\"}"
+    } else {
+        let _ = std.sync.Shared.with_mutex(state, { mut s =>
+            let _ = store_fail(mut s.st, job.id, res.out.clone(), now2)
+            s.ticks = s.ticks + 1u64
+            s.tick_fail = s.tick_fail + 1u64
+        })
+        let st_name: str = std.sync.Shared.with_mutex(state, { s =>
+            match get_job(s.st.q, job.id) {
+                .Some(j) => state_name(j.state).clone(),
+                .None => "unknown".clone(),
+            }
+        })
+        "{\"ran\":true,\"id\":${job.id},\"ok\":false,\"state\":\"${st_name}\",\"output\":\"${json_escape(res.out)}\"}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+priv fn dispatch(state: std.sync.Shared<std.sync.Mutex<SrvState>>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process } {
+    match req.route_id() {
+        0u32 => http.Response.text(200u16, INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+        1u32 => {
+            let body: str = std.sync.Shared.with_mutex(state, { s =>
+                let st: Stats = qs_stats(mut s.st.q, now_ms())
+                let up: u64 = (std.perf.now_ns() - s.started_ns) / 1000000u64
+                "{\"ok\":true,\"service\":\"bloodqueue\",\"jobs\":${st.jobs},\"records\":${st.records},\"log_bytes\":${s.st.bytes_written},\"snapshots\":${s.st.snapshots},\"persist\":${s.st.persist},\"uptime_ms\":${up}}"
+            })
+            json_res(200u16, body)
+        }
+        2u32 => {
+            let body: EnqueueReq = std.json.decode_bytes<EnqueueReq>(req.body_bytes()) catch {
+                _ => return json_res(400u16, error_json("invalid_json", "body must be {\"queue\":\"...\",\"payload\":\"...\"}"))
+            }
+            let now: u64 = now_ms()
+            let id: u64 = try {
+                std.sync.Shared.with_mutex(state, { mut s =>
+                    let got: u64 = store_enqueue(mut s.st, body.queue.clone(), body.payload.clone(), body.priority, body.delay_ms, body.max_attempts, now)?
+                    got
+                })
+            } catch {
+                QError { code, msg } => return json_res(err_status(code), error_json(code, msg))
+            }
+            let st_name: str = std.sync.Shared.with_mutex(state, { mut s =>
+                match get_job(s.st.q, id) {
+                    .Some(j) => state_name(j.state).clone(),
+                    .None => "ready".clone(),
+                }
+            })
+            json_res(201u16, "{\"id\":${id},\"state\":\"${st_name}\"}")
+        }
+        3u32 => {
+            let body: ReserveReq = std.json.decode_bytes<ReserveReq>(req.body_bytes()) catch {
+                _ => return json_res(400u16, error_json("invalid_json", "body must be {\"queue\":\"...\",\"worker\":\"...\",\"lease_ms\":30000}"))
+            }
+            let now: u64 = now_ms()
+            let got: Option<Job> = std.sync.Shared.with_mutex(state, { mut s =>
+                store_reserve(mut s.st, body.queue.clone(), body.worker.clone(), body.lease_ms, now)
+            })
+            match got {
+                .Some(j) => json_res(200u16, job_json(j)),
+                .None => http.Response.no_content(),
+            }
+        }
+        4u32 => {
+            let id_s: str = req.param(0u64) ?? ""
+            let id: u64 = parse_id(id_s) ?? 0u64
+            if id == 0u64 { return json_res(400u16, error_json("invalid_id", "job id must be a positive integer")) }
+            let body: AckReq = std.json.decode_bytes<AckReq>(req.body_bytes()) catch {
+                _ => AckReq { result: "ok".clone() }
+            }
+            let now: u64 = now_ms()
+            let got: Option<Job> = std.sync.Shared.with_mutex(state, { mut s =>
+                store_ack(mut s.st, id, body.result.clone(), now)
+            })
+            match got {
+                .None => json_res(404u16, error_json("not_found", "job not found")),
+                .Some(j) => {
+                    if j.state == .Done { json_res(200u16, job_json(j)) } else {
+                        json_res(409u16, "{\"error\":\"not_reserved\",\"detail\":\"job is ${state_name(j.state)}\",\"job\":${job_json(j)}}")
+                    }
+                }
+            }
+        }
+        5u32 => {
+            let id_s: str = req.param(0u64) ?? ""
+            let id: u64 = parse_id(id_s) ?? 0u64
+            if id == 0u64 { return json_res(400u16, error_json("invalid_id", "job id must be a positive integer")) }
+            let body: FailReq = std.json.decode_bytes<FailReq>(req.body_bytes()) catch {
+                _ => FailReq { error: "failed".clone() }
+            }
+            let now: u64 = now_ms()
+            let outcome: FailOutcome = std.sync.Shared.with_mutex(state, { mut s =>
+                store_fail(mut s.st, id, body.error.clone(), now)
+            })
+            if !outcome.found {
+                return json_res(404u16, error_json("not_found", "job not found"))
+            }
+            if !outcome.accepted {
+                let jn: str = match outcome.job {
+                    .Some(j) => state_name(j.state).clone(),
+                    .None => "unknown".clone(),
+                }
+                return json_res(409u16, "{\"error\":\"not_reserved\",\"detail\":\"job is ${jn}\"}")
+            }
+            match outcome.job {
+                .Some(j) => json_res(200u16, "{\"id\":${j.id},\"state\":\"${state_name(j.state)}\",\"attempts\":${j.attempts},\"max_attempts\":${j.max_attempts},\"run_at_ms\":${j.run_at_ms},\"result\":\"${json_escape(j.result)}\"}"),
+                .None => json_res(404u16, error_json("not_found", "job not found")),
+            }
+        }
+        6u32 => {
+            let id_s: str = req.param(0u64) ?? ""
+            let id: u64 = parse_id(id_s) ?? 0u64
+            let got: Option<Job> = std.sync.Shared.with_mutex(state, { s => get_job(s.st.q, id) })
+            match got {
+                .Some(j) => json_res(200u16, job_json(j)),
+                .None => json_res(404u16, error_json("not_found", "job not found")),
+            }
+        }
+        7u32 => {
+            let body: str = std.sync.Shared.with_mutex(state, { s =>
+                let st: Stats = qs_stats(mut s.st.q, now_ms())
+                queues_json(st)
+            })
+            json_res(200u16, body)
+        }
+        8u32 => {
+            let body: str = std.sync.Shared.with_mutex(state, { mut s =>
+                let now: u64 = now_ms()
+                let st: Stats = qs_stats(mut s.st.q, now)
+                if now > s.rate_ts_ms + 500u64 || now < s.rate_ts_ms {
+                    let dt: u64 = now - s.rate_ts_ms
+                    let da: u64 = if st.acked > s.rate_acked { st.acked - s.rate_acked } else { 0u64 }
+                    s.done_per_sec = if dt > 0u64 { (da * 1000u64) / dt } else { 0u64 }
+                    s.rate_ts_ms = now
+                    s.rate_acked = st.acked
+                }
+                let up: u64 = (std.perf.now_ns() - s.started_ns) / 1000000u64
+                stats_json(st, s.st.persist, up, s.done_per_sec, s.workers, s.demo_cmd.clone())
+            })
+            json_res(200u16, body)
+        }
+        9u32 => {
+            let q: str = std.bytes.to_str(req.query()) ?? ""
+            let limit: u64 = try {
+                let ls: str = std.url.query_param(q, "limit")?
+                std.text.parse_u64(ls)?
+            } catch {
+                _ => 50u64
+            }
+            let lim: u64 = if limit > 500u64 { 500u64 } else { limit }
+            let body: str = std.sync.Shared.with_mutex(state, { s =>
+                let b: std.text.Builder = std.text.Builder.with_capacity(512u64)
+                b.push_str("[")
+                let emitted: u64 = 0u64
+                let id: u64 = 1u64
+                loop {
+                    if id >= s.st.q.next_id || emitted >= lim { break }
+                    match get_job(s.st.q, id) {
+                        .Some(j) => {
+                            if j.state == .Dead {
+                                if emitted > 0u64 { b.push_str(",") }
+                                b.push_str(job_json(j))
+                                emitted = emitted + 1u64
+                            }
+                        }
+                        .None => {}
+                    }
+                    id = id + 1u64
+                }
+                b.push_str("]")
+                b.finish()
+            })
+            json_res(200u16, body)
+        }
+        10u32 => {
+            let id_s: str = req.param(0u64) ?? ""
+            let id: u64 = parse_id(id_s) ?? 0u64
+            if id == 0u64 { return json_res(400u16, error_json("invalid_id", "job id must be a positive integer")) }
+            let now: u64 = now_ms()
+            let got: Option<Job> = std.sync.Shared.with_mutex(state, { mut s =>
+                store_retry_dead(mut s.st, id, now)
+            })
+            match got {
+                .None => json_res(404u16, error_json("not_found", "job not found")),
+                .Some(j) => {
+                    if j.state == .Ready { json_res(200u16, job_json(j)) } else {
+                        json_res(409u16, "{\"error\":\"not_dead\",\"detail\":\"job is ${state_name(j.state)}\"}")
+                    }
+                }
+            }
+        }
+        11u32 => {
+            let now: u64 = now_ms()
+            let n: u64 = std.sync.Shared.with_mutex(state, { mut s => store_reap(mut s.st, now) })
+            json_res(200u16, "{\"reaped\":${n}}")
+        }
+        12u32 => {
+            let body: str = run_tick_named(state, "tick")
+            json_res(200u16, body)
+        }
+        13u32 => {
+            let now: u64 = now_ms()
+            let dropped: u64 = std.sync.Shared.with_mutex(state, { mut s =>
+                let n: u64 = qs_compact(mut s.st.q, now, s.st.retention_ms)
+                store_snapshot(mut s.st, now)
+                n
+            })
+            json_res(200u16, "{\"dropped\":${dropped}}")
+        }
+        _ => json_res(404u16, error_json("not_found", "route not found")),
+    }
+}
+
+/// `http.App` layer over shared server state (also shared with the in-process workers).
+pub layer AppS(move state: std.sync.Shared<std.sync.Mutex<SrvState>>): http.App needs { std.sys.Fs, std.sys.Process } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rts: Vec<http.Endpoint> = routes()
+        for i in 0..rts.len() {
+            b.add_endpoint(rts[i], i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        dispatch(state, req)
+    }
+}

@@ -1,5 +1,420 @@
 namespace bloodqueue
 
-pub fn main() -> u8 {
+const DEFAULT_SERVER: str = "http://127.0.0.1:8119"
+const DEFAULT_PORT: str = "8119"
+const DEFAULT_DATA: str = "data"
+
+priv fn usage() -> str {
+    "bloodqueue - durable job queue (WAL + binary-heap scheduler + leases + retries)\n\nusage: bloodqueue <command> [args]\n\nserver (HTTP API + dashboard + in-process workers):\n  serve [--port 8119] [--data DIR] [--workers N] [--exec \"sh -c '{payload}'\"]\n        [--queues a,b] [--lease-ms 30000] [--retention-ms 3600000] [--compact-every 20000] [--no-fsync]\n\nclient (talks to the server over HTTP, --server URL, default ${DEFAULT_SERVER}):\n  enqueue <queue> <payload> [--priority N] [--delay-ms N] [--max-attempts N]\n  reserve <queue> [--worker NAME] [--lease-ms N]\n  ack <id> [--result TEXT]\n  fail <id> [--error TEXT]\n  get <id>\n  stats\n  queues\n  dead [--limit N]\n  retry <id>              re-enqueue a dead-lettered job\n  reap                    return expired leases to ready\n  worker <queue> [--worker NAME] [--lease-ms N] [--exec \"... {payload}\"] [--once] [--max N]\n\nlocal:\n  dump [--data DIR]       inspect a data directory offline (snapshot + segment replay)\n  bench [n]               pure engine: n enqueue + n reserve+ack cycles, one JSON line\n  bench-durable [n] [--data DIR] [--no-fsync]   file store: WAL append (+fsync) per record\n  version | help | --help\n"
+}
+
+priv fn flag_value(args: Vec<str>, flag: str, fallback: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn flag_u64(args: Vec<str>, flag: str, fallback: u64) -> u64 {
+    let s: str = flag_value(args, flag, "")
+    if s.len() == 0u64 { return fallback }
+    try { std.text.parse_u64(s)? } catch { _ => fallback }
+}
+
+priv fn flag_i32(args: Vec<str>, flag: str, fallback: i32) -> i32 {
+    let s: str = flag_value(args, flag, "")
+    if s.len() == 0u64 { return fallback }
+    let v: i64 = try { std.text.parse_i64(s)? } catch { _ => return fallback }
+    v.to_i32()
+}
+
+pub struct ApiResult {
+    pub ok: bool,
+    pub status: u16,
+    pub body: str,
+}
+
+priv fn api_call(method: str, url: str, body: str) -> ApiResult needs { http.Client } {
+    let req: http.ClientRequest = if method == "GET" {
+        http.ClientRequest.get(url)
+    } else if method == "POST" {
+        http.ClientRequest.post(url).with_json_body(body)
+    } else {
+        http.ClientRequest.delete(url)
+    }
+    let resp: http.ClientResponse = http.Client.execute(req) catch {
+        _ => return ApiResult { ok: false, status: 0u16, body: "connection failed".clone() }
+    }
+    let txt: str = try {
+        resp.text()?
+    } catch {
+        _ => "".clone()
+    }
+    ApiResult { ok: resp.status >= 200u16 && resp.status < 300u16, status: resp.status, body: txt }
+}
+
+// ---------------------------------------------------------------------------
+// Client commands
+// ---------------------------------------------------------------------------
+
+priv fn cmd_enqueue(args: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("usage: bloodqueue enqueue <queue> <payload> [--priority N] [--delay-ms N] [--max-attempts N]")
+        return 2u8
+    }
+    let queue: str = args[1u64].clone()
+    let payload: str = args[2u64].clone()
+    let prio: i32 = flag_i32(args, "--priority", 0)
+    let delay: u64 = flag_u64(args, "--delay-ms", 0u64)
+    let max_att: u64 = flag_u64(args, "--max-attempts", 3u64)
+    let server: str = flag_value(args, "--server", DEFAULT_SERVER)
+    let body: str = "{\"queue\":\"${json_escape(queue)}\",\"payload\":\"${json_escape(payload)}\",\"priority\":${prio},\"delay_ms\":${delay},\"max_attempts\":${max_att}}"
+    let r: ApiResult = api_call("POST", "${server}/api/jobs", body)
+    std.sys.Stdio.write_out("${r.body}\n") ?? ()
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_reserve(args: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: bloodqueue reserve <queue> [--worker NAME] [--lease-ms N]")
+        return 2u8
+    }
+    let queue: str = args[1u64].clone()
+    let worker: str = flag_value(args, "--worker", "bloodqueue-cli")
+    let lease: u64 = flag_u64(args, "--lease-ms", 30000u64)
+    let server: str = flag_value(args, "--server", DEFAULT_SERVER)
+    let body: str = "{\"queue\":\"${json_escape(queue)}\",\"worker\":\"${json_escape(worker)}\",\"lease_ms\":${lease}}"
+    let r: ApiResult = api_call("POST", "${server}/api/jobs/reserve", body)
+    if r.status == 204u16 {
+        std.sys.Stdio.write_out("{}\n") ?? ()
+        return 0u8
+    }
+    std.sys.Stdio.write_out("${r.body}\n") ?? ()
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_ack(args: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: bloodqueue ack <id> [--result TEXT]")
+        return 2u8
+    }
+    let result: str = flag_value(args, "--result", "ok")
+    let server: str = flag_value(args, "--server", DEFAULT_SERVER)
+    let body: str = "{\"result\":\"${json_escape(result)}\"}"
+    let r: ApiResult = api_call("POST", "${server}/api/jobs/${args[1u64]}/ack", body)
+    std.sys.Stdio.write_out("${r.body}\n") ?? ()
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_fail(args: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: bloodqueue fail <id> [--error TEXT]")
+        return 2u8
+    }
+    let err: str = flag_value(args, "--error", "failed")
+    let server: str = flag_value(args, "--server", DEFAULT_SERVER)
+    let body: str = "{\"error\":\"${json_escape(err)}\"}"
+    let r: ApiResult = api_call("POST", "${server}/api/jobs/${args[1u64]}/fail", body)
+    std.sys.Stdio.write_out("${r.body}\n") ?? ()
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_get(args: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: bloodqueue get <id>")
+        return 2u8
+    }
+    let server: str = flag_value(args, "--server", DEFAULT_SERVER)
+    let r: ApiResult = api_call("GET", "${server}/api/jobs/${args[1u64]}", "")
+    std.sys.Stdio.write_out("${r.body}\n") ?? ()
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_stats(args: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio } {
+    let server: str = flag_value(args, "--server", DEFAULT_SERVER)
+    let r: ApiResult = api_call("GET", "${server}/api/stats", "")
+    std.sys.Stdio.write_out("${r.body}\n") ?? ()
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_queues(args: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio } {
+    let server: str = flag_value(args, "--server", DEFAULT_SERVER)
+    let r: ApiResult = api_call("GET", "${server}/api/queues", "")
+    std.sys.Stdio.write_out("${r.body}\n") ?? ()
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_dead(args: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio } {
+    let limit: u64 = flag_u64(args, "--limit", 50u64)
+    let server: str = flag_value(args, "--server", DEFAULT_SERVER)
+    let r: ApiResult = api_call("GET", "${server}/api/dead?limit=${limit}", "")
+    std.sys.Stdio.write_out("${r.body}\n") ?? ()
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_retry(args: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: bloodqueue retry <id>")
+        return 2u8
+    }
+    let server: str = flag_value(args, "--server", DEFAULT_SERVER)
+    let r: ApiResult = api_call("POST", "${server}/api/dead/${args[1u64]}/retry", "{}")
+    std.sys.Stdio.write_out("${r.body}\n") ?? ()
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_reap(args: Vec<str>) -> u8 needs { http.Client, std.sys.Stdio } {
+    let server: str = flag_value(args, "--server", DEFAULT_SERVER)
+    let r: ApiResult = api_call("POST", "${server}/api/reap", "{}")
+    std.sys.Stdio.write_out("${r.body}\n") ?? ()
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+@derive(std.Json)
+struct JobView {
+    id: u64 = 0u64,
+    payload: str = "",
+    queue: str = "",
+    attempts: u32 = 0u32,
+    max_attempts: u32 = 0u32,
+}
+
+/// Client-side worker: reserves jobs from the server, runs the command template, acks or fails.
+priv fn cmd_worker(args: Vec<str>) -> u8 needs { http.Client, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: bloodqueue worker <queue> [--worker NAME] [--lease-ms N] [--exec \"cmd {payload}\"] [--once] [--max N]")
+        return 2u8
+    }
+    let queue: str = args[1u64].clone()
+    let name: str = flag_value(args, "--worker", "bloodqueue-cli")
+    let lease: u64 = flag_u64(args, "--lease-ms", 30000u64)
+    let tmpl: str = flag_value(args, "--exec", "sh -c '{payload}'".clone())
+    let server: str = flag_value(args, "--server", DEFAULT_SERVER)
+    let once: bool = has_flag(args, "--once")
+    let max_n: u64 = flag_u64(args, "--max", 0u64)
+    let did: u64 = 0u64
+    let stop: bool = false
+    loop {
+        if stop { break }
+        let body: str = "{\"queue\":\"${json_escape(queue)}\",\"worker\":\"${json_escape(name)}\",\"lease_ms\":${lease}}"
+        let r: ApiResult = api_call("POST", "${server}/api/jobs/reserve", body)
+        if r.status == 204u16 {
+            if once { break }
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue
+        }
+        if !r.ok {
+            std.sys.Stdio.eprintln("bloodqueue: reserve failed: ${r.status} ${r.body}")
+            return 1u8
+        }
+        let job: JobView = std.json.decode<JobView>(r.body) catch {
+            _ => {
+                std.sys.Stdio.eprintln("bloodqueue: bad job JSON: ${r.body}")
+                return 1u8
+            }
+        }
+        let res: CmdOutcome = run_template(tmpl.clone(), job.payload.clone())
+        if res.ok {
+            let ab: str = "{\"result\":\"${json_escape(res.out)}\"}"
+            let _ = api_call("POST", "${server}/api/jobs/${job.id}/ack", ab)
+            std.sys.Stdio.write_out("ok job=${job.id} payload=${job.payload} out=${res.out}\n") ?? ()
+            did = did + 1u64
+        } else {
+            let fb: str = "{\"error\":\"${json_escape(res.out)}\"}"
+            let _ = api_call("POST", "${server}/api/jobs/${job.id}/fail", fb)
+            std.sys.Stdio.write_out("fail job=${job.id} payload=${job.payload} out=${res.out}\n") ?? ()
+            did = did + 1u64
+        }
+        if max_n > 0u64 && did >= max_n { stop = true }
+    }
     0u8
+}
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+priv fn parse_queues(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if s.len() == 0u64 {
+        out.push("default".clone())
+        return out
+    }
+    for part in s.split(",") {
+        let t: str = part.trim()
+        if t.len() > 0u64 { out.push(t.clone()) }
+    }
+    if out.len() == 0u64 { out.push("default".clone()) }
+    out
+}
+
+/// Runs worker ticks in a loop until the enclosing task scope is cancelled.
+pub fn worker_loop(move state: std.sync.Shared<std.sync.Mutex<SrvState>>, name: str) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let stop: bool = false
+    loop {
+        if stop { break }
+        let outcome: str = run_tick_named(state, name.clone())
+        if std.text.contains(outcome, "\"ran\":true") { continue }
+        let cancelled: bool = try {
+            std.tasks.sleep(std.time.millis(50))?
+            false
+        } catch {
+            std.tasks.Cancelled { .. } => true
+        }
+        if cancelled { stop = true }
+    }
+    std.sync.Shared.release_mutex<SrvState>(move state)
+}
+
+priv fn serve_loop(port: u16) -> u8 needs { http.App, std.sys.Host } {
+    try {
+        http.serve(port)?
+        0u8
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bloodqueue: serve failed on port ${port}")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let port_s: str = flag_value(args, "--port", DEFAULT_PORT)
+    let port: u64 = try { std.text.parse_u64(port_s)? } catch { _ => 8119u64 }
+    let dir: str = flag_value(args, "--data", DEFAULT_DATA)
+    let workers: u64 = flag_u64(args, "--workers", 0u64)
+    let lease_ms: u64 = flag_u64(args, "--lease-ms", 30000u64)
+    let retention_ms: u64 = flag_u64(args, "--retention-ms", 3600000u64)
+    let compact_every: u64 = flag_u64(args, "--compact-every", 20000u64)
+    let exec_tmpl: str = flag_value(args, "--exec", "sh -c '{payload}'".clone())
+    let durable: bool = !has_flag(args, "--no-fsync")
+    let queues_raw: str = flag_value(args, "--queues", "default")
+    let queues: Vec<str> = parse_queues(queues_raw)
+    let state: std.sync.Shared<std.sync.Mutex<SrvState>> = std.sync.Shared.new_mutex<SrvState>(disk_state(dir.clone(), durable, retention_ms, exec_tmpl.clone(), queues.clone(), lease_ms, workers))
+    let _ = std.sync.Shared.with_mutex(state, { mut s => s.st.compact_every = compact_every })
+    let code: u8 = scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity<std.tasks.Task<(), std.tasks.NoError>>(workers)
+        for i in 0..workers {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                worker_loop(move state.share(), "w${i}")
+            }
+            tasks.push(t)
+        }
+        std.sys.Stdio.eprintln("bloodqueue: http://127.0.0.1:${port} data=${dir} workers=${workers} durable=${durable} queues=${queues_raw} exec=${exec_tmpl}")
+        let c: u8 = provide { AppS(state.share()) } {
+            serve_loop(port.to_u16())
+        }
+        for t in move tasks {
+            std.tasks.Task.cancel(move t)
+        }
+        c
+    }
+    std.sync.Shared.release_mutex<SrvState>(move state)
+    code
+}
+
+// ---------------------------------------------------------------------------
+// Local commands
+// ---------------------------------------------------------------------------
+
+priv fn cmd_dump(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let dir: str = flag_value(args, "--data", DEFAULT_DATA)
+    let st: Store = store_open(dir.clone(), false, 3600000u64)
+    let now: u64 = now_ms()
+    let s: Stats = qs_stats(mut st.q, now)
+    let qjson: str = queues_json(qs_stats(mut st.q, now))
+    let b: std.text.Builder = std.text.Builder.with_capacity(1024u64)
+    b.push_str("{\"data_dir\":\"${json_escape(dir)}\",\"snapshots\":${st.snapshots},\"torn_bytes\":${st.torn_bytes},\"pending_log_bytes\":${st.q.log.len()},\"stats\":")
+    b.push_str(stats_json(s, true, 0u64, 0u64, 0u64, "".clone()))
+    b.push_str(",\"queues\":")
+    b.push_str(qjson)
+    b.push_str(",\"dead\":[")
+    let emitted: u64 = 0u64
+    let id: u64 = 1u64
+    loop {
+        if id >= st.q.next_id || emitted >= 50u64 { break }
+        match get_job(st.q, id) {
+            .Some(j) => {
+                if j.state == .Dead {
+                    if emitted > 0u64 { b.push_str(",") }
+                    b.push_str(job_json(j))
+                    emitted = emitted + 1u64
+                }
+            }
+            .None => {}
+        }
+        id = id + 1u64
+    }
+    b.push_str("]}")
+    std.sys.Stdio.write_out("${b.finish()}\n") ?? ()
+    0u8
+}
+
+priv fn run() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 {
+        std.sys.Stdio.write_out(usage()) ?? ()
+        return 0u8
+    }
+    let cmd: str = args[0u64]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        std.sys.Stdio.write_out(usage()) ?? ()
+        return 0u8
+    }
+    if cmd == "version" {
+        std.sys.Stdio.write_out("bloodqueue 0.1.0 (Blood 0.0.28)\n") ?? ()
+        return 0u8
+    }
+    if cmd == "bench" {
+        let n: u64 = if args.len() >= 2u64 { try { std.text.parse_u64(args[1u64])? } catch { _ => 200000u64 } } else { 200000u64 }
+        std.sys.Stdio.write_out("${bench_json(n)}\n") ?? ()
+        return 0u8
+    }
+    if cmd == "bench-durable" {
+        let n: u64 = if args.len() >= 2u64 && !args[1u64].starts_with("--") { try { std.text.parse_u64(args[1u64])? } catch { _ => 20000u64 } } else { 20000u64 }
+        let dir: str = flag_value(args, "--data", "data/bench-durable".clone())
+        let durable: bool = !has_flag(args, "--no-fsync")
+        std.sys.Stdio.write_out("${bench_durable_json(n, dir, durable)}\n") ?? ()
+        return 0u8
+    }
+    if cmd == "dump" { return cmd_dump(args) }
+    if cmd == "serve" { return cmd_serve(args) }
+
+    let client_cmd: bool = cmd == "enqueue" || cmd == "reserve" || cmd == "ack" || cmd == "fail" || cmd == "get" || cmd == "stats" || cmd == "queues" || cmd == "dead" || cmd == "retry" || cmd == "reap" || cmd == "worker"
+    if !client_cmd {
+        std.sys.Stdio.eprintln("bloodqueue: unknown command ${cmd}\n${usage()}")
+        return 2u8
+    }
+    provide {
+        tls.Disabled,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        if cmd == "enqueue" { return cmd_enqueue(args) }
+        if cmd == "reserve" { return cmd_reserve(args) }
+        if cmd == "ack" { return cmd_ack(args) }
+        if cmd == "fail" { return cmd_fail(args) }
+        if cmd == "get" { return cmd_get(args) }
+        if cmd == "stats" { return cmd_stats(args) }
+        if cmd == "queues" { return cmd_queues(args) }
+        if cmd == "dead" { return cmd_dead(args) }
+        if cmd == "retry" { return cmd_retry(args) }
+        if cmd == "reap" { return cmd_reap(args) }
+        cmd_worker(args)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run()
+    }
 }
